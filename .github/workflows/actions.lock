@@ -14,7 +14,7 @@ workflows:
         - 'haskell-actions/setup@v2.12.1'
     '.github/workflows/codeql.yml':
         - 'actions/checkout@v6.0.2'
-        - 'github/codeql-action@v4.36.0'
+        - 'github/codeql-action@v4.39.5'
     '.github/workflows/dogfood-gate.yml':
         - 'actions/checkout@v6.0.2'
         - 'hyperpolymath/deed-ecosystem@main'
@@ -93,9 +93,9 @@ dependencies:
         repo_id: 496012378
         uses:
             - 'actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f'
-    'github/codeql-action@v4.36.0':
-        ref: 'v4.36.0'
-        commit: 'sha1-7211b7c8077ea37d8641b6271f6a365a22a5fbfa'
+    'github/codeql-action@v4.39.5':
+        ref: 'v4.39.5'
+        commit: 'sha1-915412ff23e8b7659517e607487dbeae018f2934'
         owner_id: 9919
         repo_id: 259445878
     'haskell-actions/setup@v2.12.1':
