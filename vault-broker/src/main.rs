@@ -125,6 +125,19 @@ struct ErrorResponse {
 // Startup
 // ---------------------------------------------------------------------------
 
+/// Build the HTTP router. Kept separate from `main` so tests can drive it.
+///
+/// Path captures use axum 0.8 syntax (`{name}`); the 0.7 form (`:name`)
+/// panics when the router is built.
+fn app(state: Arc<BrokerState>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/credentials", get(list_credentials))
+        .route("/v1/grants", post(create_grant))
+        .route("/v1/grants/{grant_id}/redeem", post(redeem_grant))
+        .with_state(state)
+}
+
 fn load_credentials() -> HashMap<String, Credential> {
     // Collect every env var of the form RGTV_CRED_<HINT>.
     // The hint stored in the map is <HINT> (uppercased, underscores preserved).
@@ -403,12 +416,7 @@ async fn main() {
         grant_ttl: Duration::from_secs(grant_ttl_secs),
     });
 
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/v1/credentials", get(list_credentials))
-        .route("/v1/grants", post(create_grant))
-        .route("/v1/grants/:grant_id/redeem", post(redeem_grant))
-        .with_state(state);
+    let app = app(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], port));
     info!(%addr, grant_ttl_secs, "vault-broker starting");
@@ -419,4 +427,91 @@ async fn main() {
     axum::serve(listener, app)
         .await
         .expect("invariant: axum server runs until shutdown");
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "test-token";
+
+    fn test_state() -> Arc<BrokerState> {
+        let mut credentials = HashMap::new();
+        credentials.insert(
+            "DEMO".to_string(),
+            Credential {
+                value: Zeroizing::new("s3cret".to_string()),
+            },
+        );
+        Arc::new(BrokerState {
+            agent_token: Zeroizing::new(TOKEN.to_string()),
+            credentials,
+            grants: Mutex::new(HashMap::new()),
+            grant_ttl: Duration::from_secs(30),
+        })
+    }
+
+    async fn send(app: &Router, req: Request<Body>) -> (StatusCode, serde_json::Value) {
+        let resp = app.clone().oneshot(req).await.expect("router responds");
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("body reads")
+            .to_bytes();
+        (status, serde_json::from_slice(&bytes).expect("JSON body"))
+    }
+
+    fn redeem(id: &str, token: &str) -> Request<Body> {
+        Request::post(format!("/v1/grants/{id}/redeem"))
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .expect("request builds")
+    }
+
+    /// Building the router must not panic (bionic-commons#44: axum 0.8
+    /// rejected the 0.7 `:grant_id` capture at startup).
+    #[test]
+    fn router_builds() {
+        let _ = app(test_state());
+    }
+
+    /// A grant is issued, redeemed once through the captured `{grant_id}`
+    /// path, then refused on a second redeem and with a wrong token.
+    #[tokio::test]
+    async fn grant_redeems_once_through_path_capture() {
+        let app = app(test_state());
+
+        let (status, grant) = send(
+            &app,
+            Request::post("/v1/grants")
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"hint":"DEMO"}"#))
+                .expect("request builds"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "grant: {grant}");
+        let id = grant["grant_id"].as_str().expect("grant_id").to_string();
+
+        let (status, _) = send(&app, redeem(&id, "wrong")).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        let (status, body) = send(&app, redeem(&id, TOKEN)).await;
+        assert_eq!(status, StatusCode::OK, "redeem: {body}");
+        assert_eq!(body["hint"], "DEMO");
+        assert_eq!(body["value"], "s3cret");
+
+        let (status, _) = send(&app, redeem(&id, TOKEN)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }
