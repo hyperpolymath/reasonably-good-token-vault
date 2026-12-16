@@ -407,7 +407,7 @@ async fn main() {
         .route("/health", get(health))
         .route("/v1/credentials", get(list_credentials))
         .route("/v1/grants", post(create_grant))
-        .route("/v1/grants/:grant_id/redeem", post(redeem_grant))
+        .route("/v1/grants/{grant_id}/redeem", post(redeem_grant))
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 0], port));
