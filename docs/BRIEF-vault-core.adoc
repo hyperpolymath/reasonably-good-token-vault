@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: CC-BY-SA-4.0
+// Copyright (c) Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>
+= Vault core: the brief
+:toc: macro
+
+What Jonathan asked for on 26 December 2026, written down once so it need not be asked again.
+A planning thread starts from this page. Nothing here is a claim that the vault is finished.
+
+toc::[]
+
+== What was asked for
+
+[cols="3,2,4",options="header"]
+|===
+| Asked for | State | How
+
+| A new key at any time, as short as three minutes | Built and tested | A lease lives 180 seconds at most, whatever is configured
+| One for every account and organisation | Built and tested | Each has its own slot. A lease opens one slot only
+| A read-only and a read-write version of each | Built and tested | Two different stored credentials, and two different types
+| One per agent | Built and tested | Each agent is allowed slot by slot, and can be cut off at once
+| Masked in UUIDs, partly metamorphic or polymorphic | Built and tested | Every use shows a new UUIDv8 from a keyed hash. It works once
+| Machine bound | Built and tested in software | Each use is signed by the machine's P-256 key. That key still has to move into a TPM or secure enclave
+| Tokens, secrets, passwords, everything | Built and tested | One store, with a kind on each entry
+| Dead man's lever | Built and tested in memory | No signed heartbeat from the owner in time, and the keys and store are wiped
+| Collapse if the machine is dead, with a copy on tape | To build | See below
+| Secret types | Partly | A secret has one audited way out. The Agda theorem is not yet linked to this code
+| Hardware key and biometrics | To build | FIDO2 with user verification, which is where the fingerprint or face check happens
+| Containers | To build | No root, no shell, read-only disk, no core dumps, no swap
+| As much automation as possible | To build | A helper beside each agent renews leases, so nobody has to ask
+|===
+
+== The dead machine and the tape
+
+A machine that has died cannot wipe itself. So the wipe must not depend on it.
+
+. The master key is never written to that machine's disk. It is unwrapped into locked memory by
+  the owner's hardware key. Power off, crash or theft leaves only ciphertext with no key.
+. While the machine runs, a missed heartbeat wipes the key in memory.
+. Collapse is final on that machine. Nothing there can bring the vault back.
+. The other copy goes to the tape streamer: encrypted before it leaves, incremental, always the
+  latest version, and offline between runs. Encrypted USB sticks do the same job for less.
+  The key to that copy is kept apart from both the copy and the machine.
+. Two hardware keys at least, kept apart, or a split key. One lost key must not mean everything lost.
+. A restore is tested on a schedule. A backup never restored does not count as one.
+. A restore must not bring back a revoked credential. The newest revocation list is applied first.
+
+== To research, from the latest sources
+
+* Quantum: hybrid ML-KEM with X25519 for stored and moving keys, and ML-DSA for long-lived
+  signatures. Which TPMs and hardware keys support them yet.
+* Zero knowledge: proving a right to use a key without naming the agent or the slot.
+* Steganography and stealth: hiding that a vault is there. This is an extra layer and never the
+  thing the safety rests on.
+* Software-defined perimeter: no open port at all until a signed knock.
+* Isolation both ways: the agent cannot reach the vault's memory, and a taken-over vault cannot
+  reach the agent or the network beyond its allowed targets.
+* Threshold signing and split master keys.
+* Confidential computing, with attestation before a machine gets a lease.
+* Which services can really issue three-minute or read-only keys. Where one cannot, the vault
+  must make the call itself and never hand the key over.
+* Honeytokens, rate limits, side channels, memory protection.
+
+== How it is to be proved
+
+* A written threat model first.
+* The lease life cycle in TLA+. The one-way-out rule tied to `secret-types`.
+* Fuzzing and property tests. Reproducible, signed builds.
+* Chaos engineering: kill containers, cut the network, skew clocks, fail the hardware key, pull
+  the lever mid-use. It passes only if it always fails shut and never leaks.
+* A review by someone outside.
+
+== What must not be claimed
+
+* That it is perfect, or cannot be broken.
+* That a UUID hides anything by itself. The keyed hash and the signature do the work.
+* That one collapse reaches a key already given to an outside service. Those must be revoked there.
+
+== Needs Jonathan, once each
+
+* Enrol two hardware keys.
+* Say how long the heartbeat may be silent. A long absence must not wipe everything
+  by surprise, so the tape has to be proved first.

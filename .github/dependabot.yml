@@ -32,6 +32,17 @@ updates:
       prefix: "chore(deps)"
       include: "scope"
 
+  # Rust dependencies — vault-core
+  - package-ecosystem: "cargo"
+    directory: "/vault-core"
+    schedule:
+      interval: "daily"
+    open-pull-requests-limit: 10
+    labels: ["dependencies", "security", "rust"]
+    commit-message:
+      prefix: "chore(deps)"
+      include: "scope"
+
   # Rust dependencies — rgtv-cli
   - package-ecosystem: "cargo"
     directory: "/rgtv-cli"

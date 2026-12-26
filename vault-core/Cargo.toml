@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: MPL-2.0
+[package]
+name = "vault-core"
+version = "0.1.0"
+edition = "2021"
+license = "MPL-2.0"
+description = "RGTV core: short leases, rolling UUIDv8 handles, machine binding, dead man's lever"
+authors = ["Jonathan D.A. Jewell <j.d.a.jewell@open.ac.uk>"]
+repository = "https://github.com/hyperpolymath/reasonably-good-token-vault"
+
+[dependencies]
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+p256 = { version = "0.13", features = ["ecdsa"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
+uuid = { version = "1", features = ["v8"] }
+zeroize = "1"
