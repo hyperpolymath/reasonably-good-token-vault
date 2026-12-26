@@ -64,11 +64,34 @@ What this changes here:
   only be done one after another. Chips built for that one job matter here. They set how fast
   anybody can go, and so how much time a proof is really worth.
 
-== The toll gate
+== Old mining chips: one sum, one simple question
 
-Jonathan's idea: use a chip built for one sum, not to encrypt anything, but for the thing it is
-uniquely good at. A small appliance on the network answers a fresh challenge in about a second.
-Anyone without one waits hours. The vault checks the answer in under a microsecond.
+Jonathan's starting point: there are a great many old mining chips about, and they cannot be
+completely useless. They look useless because each can do only one sum. So stop asking what they
+could encrypt. Look for an analogue: a simple question which that one sum can answer, alongside
+everything else.
+
+*Which question is still open.* The conversation where this began stopped before settling it, and
+that conversation has not been found. The candidates so far:
+
+. *Did you really spend the effort, just now?* This is the toll gate, below. Jonathan's view:
+  possibly a sensible one, and a good candidate.
+. *Has this record been rewritten since?* Old miners keep piling work on top of the vault's log.
+  Anyone who changes a line must do all the work above it again. One day of a 1 TH/s miner is
+  about 91 years for the four cores measured below. It is one day for the same miner, and moments
+  for a large mining farm. So it needs an outside witness as well, and never stands alone.
+. *Is anybody still there?* A box that keeps working leaves a trail that stops when it stops. That
+  could feed the dead man's lever, beside the owner's signed heartbeat and never in its place.
+. *Which chip is this?* No two chips make the same mistakes when run too fast or too cold.
+  Untested guess: an old board of many chips could be its own fingerprint.
+
+To settle it: take one old miner and try each question against the plainest rival, such as a rate
+limit, a signed log or a TPM. Keep only what beats its rival. Count the electricity too.
+
+=== The toll gate
+
+A small appliance on the network answers a fresh challenge in about a second. Anyone without one
+waits hours. The vault checks the answer in under a microsecond.
 
 It stands in front of the software-defined perimeter as one more guard. It does not replace one.
 
