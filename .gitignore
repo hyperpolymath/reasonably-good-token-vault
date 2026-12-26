@@ -12,6 +12,7 @@ Thumbs.db
 
 # Rust — per-crate target directories (root /target/ is root-anchored, won't match subdirs)
 /target/
+vault-core/target/
 vault-broker/target/
 vault-worker/target/
 rgtv-cli/target/
