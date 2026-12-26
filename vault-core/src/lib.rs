@@ -102,7 +102,10 @@ impl Scope for ReadWrite {
 
 /// The next handle: a UUIDv8 whose 122 free bits come from HMAC-SHA-256.
 fn handle(key: &[u8; 32], counter: u64) -> Uuid {
-    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC takes any key length");
+    // HMAC pads a short key with zeros to 64 bytes. Doing it here leaves no error to handle.
+    let mut block = Zeroizing::new([0u8; 64]);
+    block[..32].copy_from_slice(key);
+    let mut mac = <Hmac<Sha256> as KeyInit>::new((&*block).into());
     mac.update(b"rgtv/handle/v1");
     mac.update(&counter.to_be_bytes());
     let out = mac.finalize().into_bytes();
@@ -455,6 +458,18 @@ impl<C: Clock> Vault<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The padded key must give standard HMAC-SHA-256, not something of our own.
+    #[test]
+    fn the_handle_is_standard_hmac() {
+        let key = [9u8; 32];
+        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).unwrap();
+        mac.update(b"rgtv/handle/v1");
+        mac.update(&5u64.to_be_bytes());
+        let mut half = [0u8; 16];
+        half.copy_from_slice(&mac.finalize().into_bytes()[..16]);
+        assert_eq!(handle(&key, 5), Uuid::new_v8(half));
+    }
 
     struct Still;
     impl Clock for Still {
