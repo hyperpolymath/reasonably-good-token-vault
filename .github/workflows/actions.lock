@@ -17,7 +17,7 @@ workflows:
         - 'github/codeql-action@536ab0cf61cdc964bbc218ac93b5274e7c297b2c'
     '.github/workflows/dogfood-gate.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
-        - 'hyperpolymath/deed-ecosystem@ed83d6927e8fb21431e403dbf6d7a4af96772746'
+        - 'hyperpolymath/deed-ecosystem@4ff521ae48bac639c8258fd4da1b73101988e1f1'
         - 'hyperpolymath/k9-ecosystem@c1a34884054fabf0e9de81dbf68f4ba7874e85f1'
     '.github/workflows/governance.yml': []
     '.github/workflows/hypatia-scan.yml': []
@@ -81,9 +81,9 @@ dependencies:
         commit: 'sha1-9f3ac506801e8cf9661c4418b85eac599d33e426'
         owner_id: 75048950
         repo_id: 623796603
-    'hyperpolymath/deed-ecosystem@ed83d6927e8fb21431e403dbf6d7a4af96772746':
+    'hyperpolymath/deed-ecosystem@4ff521ae48bac639c8258fd4da1b73101988e1f1':
         ref: 'main'
-        commit: 'sha1-ed83d6927e8fb21431e403dbf6d7a4af96772746'
+        commit: 'sha1-4ff521ae48bac639c8258fd4da1b73101988e1f1'
         owner_id: 6759885
         repo_id: 1275649586
     'hyperpolymath/k9-ecosystem@c1a34884054fabf0e9de81dbf68f4ba7874e85f1':
