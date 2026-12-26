@@ -13,6 +13,6 @@ chacha20poly1305 = "0.10"
 hmac = "0.12"
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }
-sha2 = "0.10"
+sha2 = "0.11"
 uuid = { version = "1", features = ["v8"] }
 zeroize = "1"
