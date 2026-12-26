@@ -441,7 +441,11 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    const TOKEN: &str = "test-token";
+    /// One random bearer token per test run, so no credential is written down here.
+    fn token() -> &'static str {
+        static VALUE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        VALUE.get_or_init(|| uuid::Uuid::new_v4().to_string())
+    }
 
     fn test_state() -> Arc<BrokerState> {
         let mut credentials = HashMap::new();
@@ -452,7 +456,7 @@ mod tests {
             },
         );
         Arc::new(BrokerState {
-            agent_token: Zeroizing::new(TOKEN.to_string()),
+            agent_token: Zeroizing::new(token().to_string()),
             credentials,
             grants: Mutex::new(HashMap::new()),
             grant_ttl: Duration::from_secs(30),
@@ -494,7 +498,7 @@ mod tests {
         let (status, grant) = send(
             &app,
             Request::post("/v1/grants")
-                .header("authorization", format!("Bearer {TOKEN}"))
+                .header("authorization", format!("Bearer {}", token()))
                 .header("content-type", "application/json")
                 .body(Body::from(r#"{"hint":"DEMO"}"#))
                 .expect("request builds"),
@@ -506,12 +510,12 @@ mod tests {
         let (status, _) = send(&app, redeem(&id, "wrong")).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-        let (status, body) = send(&app, redeem(&id, TOKEN)).await;
+        let (status, body) = send(&app, redeem(&id, token())).await;
         assert_eq!(status, StatusCode::OK, "redeem: {body}");
         assert_eq!(body["hint"], "DEMO");
         assert_eq!(body["value"], "s3cret");
 
-        let (status, _) = send(&app, redeem(&id, TOKEN)).await;
+        let (status, _) = send(&app, redeem(&id, token())).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
