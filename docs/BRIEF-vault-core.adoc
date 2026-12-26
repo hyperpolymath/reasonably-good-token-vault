@@ -64,6 +64,50 @@ What this changes here:
   only be done one after another. Chips built for that one job matter here. They set how fast
   anybody can go, and so how much time a proof is really worth.
 
+== The toll gate
+
+Jonathan's idea: use a chip built for one sum, not to encrypt anything, but for the thing it is
+uniquely good at. A small appliance on the network answers a fresh challenge in about a second.
+Anyone without one waits hours. The vault checks the answer in under a microsecond.
+
+It stands in front of the software-defined perimeter as one more guard. It does not replace one.
+
+Measured on 26 December 2026 with Bitcoin-shaped work (SHA-256 twice over an 80-byte header):
+four ordinary cores managed about 30 million tries a second, and one check took 0.13 microseconds.
+The other two columns are arithmetic at an assumed speed, not measurements.
+
+[cols="1,2,2,2",options="header"]
+|===
+| Work | Four cores, measured rate | Assumed 10 GH/s graphics card | Assumed 1 TH/s miner
+| 2^36^ | 38 minutes | 7 seconds | under 0.1 seconds
+| 2^40^ | 10 hours | 2 minutes | about 1 second
+| 2^43^ | 3 days | 15 minutes | about 9 seconds
+|===
+
+Rules for it:
+
+* The challenge holds a fresh random value, the beacon and the caller's machine key. An answer
+  works once, for that caller, for a few seconds.
+* It proves that work was done. It does not prove who did it. Anyone can buy or rent the same chip.
+  Identity still comes from the machine key.
+* Whoever holds the bigger miner passes easily. It slows a crowd of attackers, not a rich one.
+* If the appliance dies, the owner needs another way in, or the gate locks them out.
+
+First experiment: one home miner, one gate, and a flood of false callers. Measure the honest
+caller's wait, the flood's cost and the vault's load, against a plain rate limit. Keep the gate
+only if it beats the rate limit.
+
+=== Its older cousin: only the real chip is fast enough
+
+A connected idea, and a different one. Each chip has a published description. Anyone can work out
+its answer to a challenge from that, slowly. Only the chip itself answers at once. A right answer
+in time therefore shows which chip it was, and there is no secret in it to steal. The research
+names are public PUF and SIMPL system.
+
+The toll gate asks whether the work was done. This asks which chip did it. Together they could
+cover both. It needs a special chip, and the timing only works close by, because delays on the
+internet would hide the difference. A TPM is the practical choice until then.
+
 == To research, from the latest sources
 
 * Quantum: hybrid ML-KEM with X25519 for stored and moving keys, and ML-DSA for long-lived
