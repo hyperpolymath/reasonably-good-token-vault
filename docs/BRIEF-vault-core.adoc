@@ -44,6 +44,26 @@ A machine that has died cannot wipe itself. So the wipe must not depend on it.
 . A restore is tested on a schedule. A backup never restored does not count as one.
 . A restore must not bring back a revoked credential. The newest revocation list is applied first.
 
+== Which machine, and when
+
+These are two questions, and one mechanism cannot answer both.
+
+. *Which machine:* a physically unclonable function. Tiny differences from manufacture make each
+  chip its own fingerprint. Its worth is that nobody can build a second one, not that it is
+  secret. `oblibeny` already specifies one, from the power-up state of SRAM.
+. *When:* a public random beacon. Nobody can know its value before it is published, so anything
+  that contains it was made afterwards. A perfect copy of the machine cannot forge that.
+. *Tying them together:* order. Each audit line and each heartbeat covers the one before it.
+
+What this changes here:
+
+* A heartbeat must include the latest beacon value. Today the owner's key could sign a year of
+  heartbeats in advance, and whoever held them could keep the lever up.
+* A vault restored from a snapshot must see a fresh beacon before it opens.
+* To research: verifiable delay functions, which prove that time has passed because the sums can
+  only be done one after another. Chips built for that one job matter here. They set how fast
+  anybody can go, and so how much time a proof is really worth.
+
 == To research, from the latest sources
 
 * Quantum: hybrid ML-KEM with X25519 for stored and moving keys, and ML-DSA for long-lived
