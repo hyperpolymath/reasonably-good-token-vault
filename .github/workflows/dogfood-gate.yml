@@ -42,7 +42,7 @@ jobs:
 
       - name: Validate A2ML manifests
         if: steps.detect.outputs.count > 0
-        uses: hyperpolymath/deed-ecosystem/validate-action@ed83d6927e8fb21431e403dbf6d7a4af96772746 # main
+        uses: hyperpolymath/deed-ecosystem/validate-action@4ff521ae48bac639c8258fd4da1b73101988e1f1 # main
         with:
           path: '.'
           strict: 'false'
