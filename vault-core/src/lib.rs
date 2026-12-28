@@ -326,7 +326,7 @@ impl<C: Clock> Vault<C> {
         OsRng.fill_bytes(&mut nonce);
         let ciphertext = XChaCha20Poly1305::new((&**master).into())
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 Payload {
                     msg: &secret.0,
                     aad: &place(&slot, access),
@@ -431,7 +431,7 @@ impl<C: Clock> Vault<C> {
             .ok_or(Error::Refused)?;
         let master = self.master.as_ref().ok_or(Error::Collapsed)?;
         let opened = XChaCha20Poly1305::new((&**master).into()).decrypt(
-            XNonce::from_slice(&sealed.nonce),
+            &XNonce::from(sealed.nonce),
             Payload {
                 msg: &sealed.ciphertext,
                 aad: &place(&slot, access),
@@ -458,12 +458,13 @@ impl<C: Clock> Vault<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::elliptic_curve::Generate;
 
     /// The padded key must give standard HMAC-SHA-256, not something of our own.
     #[test]
     fn the_handle_is_standard_hmac() {
         let key = [9u8; 32];
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).unwrap();
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap();
         mac.update(b"rgtv/handle/v1");
         mac.update(&5u64.to_be_bytes());
         let mut half = [0u8; 16];
@@ -481,10 +482,7 @@ mod tests {
     /// Someone who can edit the store swaps one account's ciphertext into another's place.
     #[test]
     fn a_stored_credential_cannot_be_moved_to_another_account() {
-        let (owner, machine) = (
-            SigningKey::random(&mut OsRng),
-            SigningKey::random(&mut OsRng),
-        );
+        let (owner, machine) = (SigningKey::generate(), SigningKey::generate());
         let hour = Duration::from_secs(3600);
         let key = Zeroizing::new([3u8; 32]);
         let mut v = Vault::open(key, *owner.verifying_key(), hour, hour, Still);

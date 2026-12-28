@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 //! One test for each rule, each with an attempt to break it.
 use p256::ecdsa::{signature::Signer, Signature, SigningKey, VerifyingKey};
+use p256::elliptic_curve::Generate;
 use rand_core::{OsRng, RngCore};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,8 +47,8 @@ fn random(n: usize) -> Vec<u8> {
 fn bench() -> Bench {
     let (clock, owner, machine) = (
         Hand::default(),
-        SigningKey::random(&mut OsRng),
-        SigningKey::random(&mut OsRng),
+        SigningKey::generate(),
+        SigningKey::generate(),
     );
     let mut master = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *master);
@@ -135,7 +136,7 @@ fn a_stolen_lease_fails_on_another_machine_and_does_not_harm_the_real_one() {
     let mut l = b.lease::<ReadOnly>();
     let real = l.present_read(&b.machine, b"get");
     let mut stolen = real.clone();
-    let thief = SigningKey::random(&mut OsRng);
+    let thief = SigningKey::generate();
     let mut m = b"rgtv/present/v1".to_vec();
     m.extend_from_slice(real.handle.as_bytes());
     m.push(0);
