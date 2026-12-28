@@ -65,6 +65,10 @@ What this changes here:
   feed does not help.
 * Still to build for that: the part that fetches a real beacon and checks the beacon's own
   signature on each value. Until then the vault believes whatever feed it is given.
+* The length and last hash of the audit log are kept outside after every line, so cutting the end
+  off shows. *Built and tested* with a made-up outside copy. If a line cannot be kept outside, no
+  secret is used, no lease is issued and nothing is stored. Revoking and collapsing never wait for
+  it. Still to build: the real place outside, which the vault's machine must not be able to rewrite.
 * A vault restored from a snapshot must see a fresh beacon before it opens. Partly built: with no
   beacon it does not open. It cannot yet tell that a feed was already behind when it opened.
 * To research: verifiable delay functions, which prove that time has passed because the sums can
