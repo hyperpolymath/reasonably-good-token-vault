@@ -57,9 +57,16 @@ These are two questions, and one mechanism cannot answer both.
 
 What this changes here:
 
-* A heartbeat must include the latest beacon value. Today the owner's key could sign a year of
-  heartbeats in advance, and whoever held them could keep the lever up.
-* A vault restored from a snapshot must see a fresh beacon before it opens.
+* A heartbeat must include a recent beacon value. Without one, the owner's key could sign a year
+  of heartbeats in advance, and whoever held them could keep the lever up. *Built and tested* with
+  a made-up beacon: a heartbeat signed early, a repeated round, a round over five minutes old and
+  an unreachable beacon are all refused. Refused means the lever keeps falling, not that it falls
+  at once. The vault also reckons by its own clock when each round came out, so a frozen or slowed
+  feed does not help.
+* Still to build for that: the part that fetches a real beacon and checks the beacon's own
+  signature on each value. Until then the vault believes whatever feed it is given.
+* A vault restored from a snapshot must see a fresh beacon before it opens. Partly built: with no
+  beacon it does not open. It cannot yet tell that a feed was already behind when it opened.
 * To research: verifiable delay functions, which prove that time has passed because the sums can
   only be done one after another. Chips built for that one job matter here. They set how fast
   anybody can go, and so how much time a proof is really worth.

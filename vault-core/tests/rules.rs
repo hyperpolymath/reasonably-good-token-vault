@@ -3,8 +3,9 @@
 use p256::ecdsa::{signature::Signer, Signature, SigningKey, VerifyingKey};
 use p256::elliptic_curve::Generate;
 use rand_core::{OsRng, RngCore};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use vault_core::*;
@@ -22,9 +23,55 @@ impl Hand {
         self.0.fetch_add(s, Ordering::SeqCst);
     }
 }
+/// A made-up beacon with its own clock, so a test can freeze it, slow it or cut it off.
+#[derive(Clone)]
+struct Sky {
+    time: Hand,
+    up: Arc<AtomicBool>,
+    seed: u64,
+}
+const PERIOD: u64 = 3;
+impl Sky {
+    fn new() -> Self {
+        Self {
+            time: Hand::default(),
+            up: Arc::new(AtomicBool::new(true)),
+            seed: OsRng.next_u64(),
+        }
+    }
+    fn round(&self) -> u64 {
+        1000 + self.time.0.load(Ordering::SeqCst) / PERIOD
+    }
+    /// What the beacon will say. Only a test can ask before the round is out.
+    fn pulse(&self, round: u64) -> Pulse {
+        let mut h = Sha256::new();
+        h.update(self.seed.to_be_bytes());
+        h.update(round.to_be_bytes());
+        let value = h.finalize().into();
+        Pulse { round, value }
+    }
+    fn cut(&self, up: bool) {
+        self.up.store(up, Ordering::SeqCst);
+    }
+}
+impl Beacon for Sky {
+    fn period(&self) -> Duration {
+        Duration::from_secs(PERIOD)
+    }
+    fn latest(&self) -> Option<Pulse> {
+        self.up
+            .load(Ordering::SeqCst)
+            .then(|| self.pulse(self.round()))
+    }
+    fn value(&self, round: u64) -> Option<[u8; 32]> {
+        let out = self.up.load(Ordering::SeqCst) && round <= self.round();
+        out.then(|| self.pulse(round).value)
+    }
+}
 struct Bench {
-    vault: Vault<Hand>,
+    vault: Vault<Hand, Sky>,
     clock: Hand,
+    sky: Sky,
     owner: SigningKey,
     machine: SigningKey,
     slot: Slot,
@@ -44,6 +91,7 @@ fn random(n: usize) -> Vec<u8> {
     OsRng.fill_bytes(&mut v);
     v
 }
+const DAY: u64 = 86_400;
 fn bench() -> Bench {
     let (clock, owner, machine) = (
         Hand::default(),
@@ -52,8 +100,16 @@ fn bench() -> Bench {
     );
     let mut master = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *master);
-    let day = Duration::from_secs(86_400);
-    let mut vault = Vault::open(master, *owner.verifying_key(), MAX_TTL, day, clock.clone());
+    let (day, sky) = (Duration::from_secs(DAY), Sky::new());
+    let mut vault = Vault::open(
+        master,
+        *owner.verifying_key(),
+        MAX_TTL,
+        day,
+        clock.clone(),
+        sky.clone(),
+    )
+    .unwrap();
     let (slot, ro, rw) = (slot("org", "me"), random(40), random(40));
     vault
         .put(slot.clone(), Access::Read, Secret::new(ro.clone()))
@@ -66,6 +122,7 @@ fn bench() -> Bench {
     Bench {
         vault,
         clock,
+        sky,
         owner,
         machine,
         slot,
@@ -74,6 +131,21 @@ fn bench() -> Bench {
     }
 }
 impl Bench {
+    fn forward(&self, s: u64) {
+        self.clock.forward(s);
+        self.sky.time.forward(s);
+    }
+    fn sign(&self, round: u64) -> Signature {
+        self.owner.sign(&heartbeat_bytes(&self.sky.pulse(round)))
+    }
+    /// The owner reads the newest round, signs it and sends it.
+    fn beat(&mut self) -> Result<(), Error> {
+        let round = self.sky.round();
+        self.vault.heartbeat(round, &self.sign(round))
+    }
+    fn last_event(&self) -> &str {
+        &self.vault.log().last().unwrap().event
+    }
     fn lease<S: Scope>(&mut self) -> Lease<S> {
         self.vault
             .issue("a1", &self.slot, *self.machine.verifying_key())
@@ -159,17 +231,18 @@ fn a_lease_dies_at_three_minutes_even_if_a_longer_life_is_asked_for() {
         hour,
         hour * 24,
         b.clock.clone(),
+        b.sky.clone(),
     );
-    b.vault = v;
+    b.vault = v.unwrap();
     b.vault
         .put(b.slot.clone(), Access::Read, Secret::new(random(8)))
         .unwrap();
     b.vault.allow("a1", &b.slot.clone(), Access::Read);
     let mut l = b.lease::<ReadOnly>();
-    b.clock.forward(179);
+    b.forward(179);
     let p = l.present_read(&b.machine, b"get");
     assert!(b.matches(&p, b"").is_ok());
-    b.clock.forward(1);
+    b.forward(1);
     let p = l.present_read(&b.machine, b"get");
     assert_eq!(b.matches(&p, b""), Err(Error::Refused));
     assert_eq!(b.vault.live_leases(), 0);
@@ -192,23 +265,18 @@ fn only_what_was_allowed_is_issued_and_revoking_is_immediate() {
 #[test]
 fn the_lever_collapses_the_vault_unless_the_owner_holds_it() {
     let mut b = bench();
-    let beat = |k: &SigningKey, n: u64| -> Signature { k.sign(&heartbeat_bytes(n)) };
-    let (one, two) = (beat(&b.owner, 1), beat(&b.owner, 2));
-    b.clock.forward(86_399);
-    assert!(b.vault.heartbeat(1, &one).is_ok());
-    b.clock.forward(86_399);
-    assert_eq!(b.vault.heartbeat(1, &one), Err(Error::Refused), "replayed");
+    b.forward(DAY - 1);
+    assert_eq!(b.beat(), Ok(()));
+    b.forward(DAY - 1);
+    let round = b.sky.round();
+    let forged = b.machine.sign(&heartbeat_bytes(&b.sky.pulse(round)));
     assert_eq!(
-        b.vault.heartbeat(9, &beat(&b.machine, 9)),
+        b.vault.heartbeat(round, &forged),
         Err(Error::Refused),
         "not the owner"
     );
-    b.clock.forward(1);
-    assert_eq!(
-        b.vault.heartbeat(2, &two),
-        Err(Error::Collapsed),
-        "too late"
-    );
+    b.forward(1);
+    assert_eq!(b.beat(), Err(Error::Collapsed), "too late");
     assert!(!b.vault.is_open());
     let m = *b.machine.verifying_key();
     assert_eq!(
@@ -219,6 +287,151 @@ fn the_lever_collapses_the_vault_unless_the_owner_holds_it() {
         .vault
         .put(b.slot.clone(), Access::Read, Secret::new(vec![1]))
         .is_err());
+}
+/// The owner's key signs a year of heartbeats today. None of them holds the lever tomorrow.
+#[test]
+fn a_heartbeat_signed_early_is_refused() {
+    let mut b = bench();
+    b.forward(PERIOD);
+    let tomorrow = b.sky.round() + (DAY - 60) / PERIOD;
+    // Whoever signs early must put something where the value goes: a guess, or a value already out.
+    let guess = Pulse {
+        round: tomorrow,
+        value: [0; 32],
+    };
+    let reused = Pulse {
+        round: tomorrow,
+        value: b.sky.latest().unwrap().value,
+    };
+    let early = [guess, reused].map(|p| b.owner.sign(&heartbeat_bytes(&p)));
+    let no_value = b.owner.sign(&tomorrow.to_be_bytes());
+    for s in early.iter().chain([&no_value]) {
+        assert_eq!(b.vault.heartbeat(tomorrow, s), Err(Error::Refused));
+        assert!(b.last_event().contains("not published"));
+    }
+    b.forward(DAY - 60);
+    assert_eq!(b.sky.round(), tomorrow);
+    for s in early.iter().chain([&no_value]) {
+        assert_eq!(b.vault.heartbeat(tomorrow, s), Err(Error::Refused));
+        assert!(b.last_event().contains("wrong beacon value"));
+    }
+    assert_eq!(b.beat(), Ok(()), "signed now, the same round is good");
+}
+#[test]
+fn a_repeated_or_older_round_is_refused() {
+    let mut b = bench();
+    assert_eq!(b.beat(), Err(Error::Refused), "the round it opened on");
+    b.forward(2 * PERIOD);
+    let round = b.sky.round();
+    let (older, this) = (b.sign(round - 1), b.sign(round));
+    assert_eq!(b.vault.heartbeat(round, &this), Ok(()));
+    for (r, s) in [(round, &this), (round - 1, &older)] {
+        assert_eq!(b.vault.heartbeat(r, s), Err(Error::Refused));
+        assert!(b.last_event().contains("already used or older"));
+    }
+}
+#[test]
+fn a_stale_round_is_refused_and_a_recent_one_is_not() {
+    let mut b = bench();
+    b.forward(PERIOD);
+    let (first, second) = (b.sky.round(), b.sky.round() + 1);
+    let held = b.sign(first);
+    b.forward(PULSE_AGE.as_secs());
+    // Exactly at the limit is still good, so an owner has time to reach for the hardware key.
+    let mut same = bench();
+    same.forward(PERIOD);
+    let s = same.sign(first);
+    same.forward(PULSE_AGE.as_secs());
+    assert_eq!(same.vault.heartbeat(first, &s), Ok(()));
+    b.forward(1);
+    assert_eq!(b.vault.heartbeat(first, &held), Err(Error::Refused));
+    assert!(b.last_event().contains("stale"));
+    let next = b.sign(second);
+    assert_eq!(b.vault.heartbeat(second, &next), Ok(()));
+}
+/// Rounds already published can be signed in bulk too. A feed that plays them back slowly, or
+/// stops, must not make them last.
+#[test]
+fn a_frozen_or_slow_beacon_cannot_keep_the_lever_up() {
+    let mut b = bench();
+    b.forward(3000);
+    let hoard: Vec<_> = (1001..=2000).map(|r| (r, b.sign(r))).collect();
+    // The feed stays where it was while time goes on. Every 10 s, spend the oldest signature the
+    // vault will still take, which is the way to make them last longest.
+    let (mut accepted, mut last_good) = (0, 0);
+    for step in 0..200 {
+        if hoard.iter().any(|(r, s)| b.vault.heartbeat(*r, s).is_ok()) {
+            accepted += 1;
+            last_good = step * 10;
+        }
+        b.clock.forward(10);
+    }
+    assert!(accepted > 1, "the attack must get started to mean anything");
+    assert!(
+        last_good <= PULSE_AGE.as_secs() + 10,
+        "held for {last_good} s"
+    );
+    b.clock.forward(DAY);
+    assert!(!b.vault.is_open());
+}
+#[test]
+fn an_unreachable_beacon_fails_closed() {
+    let mut b = bench();
+    b.forward(PERIOD);
+    b.sky.cut(false);
+    assert_eq!(b.beat(), Err(Error::Refused));
+    assert!(b.last_event().contains("unreachable"));
+    // A short cut does no harm: the lever is still up, and works again when the beacon is back.
+    b.forward(DAY / 2);
+    assert!(b.vault.is_open());
+    b.sky.cut(true);
+    assert_eq!(b.beat(), Ok(()));
+    // A long one lets the lever fall, whatever the owner signs.
+    b.sky.cut(false);
+    for _ in 0..23 {
+        b.forward(3600);
+        assert_eq!(b.beat(), Err(Error::Refused));
+    }
+    b.forward(3600);
+    assert_eq!(b.beat(), Err(Error::Collapsed));
+    b.sky.cut(true);
+    assert_eq!(b.beat(), Err(Error::Collapsed), "and it stays down");
+}
+#[test]
+fn a_vault_does_not_open_without_the_beacon() {
+    let b = bench();
+    b.sky.cut(false);
+    let key = Zeroizing::new([7u8; 32]);
+    let (owner, day) = (*b.owner.verifying_key(), Duration::from_secs(DAY));
+    let v = Vault::open(key, owner, MAX_TTL, day, b.clock.clone(), b.sky.clone());
+    assert_eq!(v.err(), Some(Error::Refused));
+}
+/// Clocks drift. An honest owner must not be shut out, whichever way the vault's clock is wrong,
+/// and after a long time an old round must still be refused.
+#[test]
+fn a_drifting_clock_neither_shuts_the_owner_out_nor_lets_old_rounds_in() {
+    for (fast, slow) in [(0, 0), (18, 0), (0, 18)] {
+        let mut b = bench();
+        for day in 0..200 {
+            b.forward(DAY - 60);
+            b.clock.forward(fast);
+            b.sky.time.forward(slow);
+            assert_eq!(b.beat(), Ok(()), "day {day}: {}", b.last_event());
+        }
+        b.forward(PERIOD);
+        let round = b.sky.round();
+        let held = b.sign(round);
+        b.forward(PULSE_AGE.as_secs() + 30);
+        assert_eq!(b.vault.heartbeat(round, &held), Err(Error::Refused));
+        assert!(b.last_event().contains("stale"));
+    }
+}
+#[test]
+fn an_absurd_round_is_refused_without_a_crash() {
+    let mut b = bench();
+    let s = b.sign(u64::MAX);
+    assert_eq!(b.vault.heartbeat(u64::MAX, &s), Err(Error::Refused));
+    assert_eq!(b.vault.heartbeat(0, &s), Err(Error::Refused));
 }
 #[test]
 fn nothing_secret_is_printed_or_logged_and_the_log_shows_tampering() {
