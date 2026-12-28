@@ -73,12 +73,17 @@ impl Beacon for Sky {
 struct Outside {
     heads: Arc<Mutex<Vec<Head>>>,
     up: Arc<AtomicBool>,
+    /// How many seconds each answer takes, on this clock.
+    delay: Hand,
+    clock: Hand,
 }
 impl Outside {
-    fn new() -> Self {
+    fn new(clock: Hand) -> Self {
         Self {
             heads: Arc::default(),
             up: Arc::new(AtomicBool::new(true)),
+            delay: Hand::default(),
+            clock,
         }
     }
     fn last(&self) -> Head {
@@ -90,6 +95,7 @@ impl Outside {
 }
 impl Witness for Outside {
     fn keep(&mut self, head: Head) -> bool {
+        self.clock.forward(self.delay.now().as_secs());
         let up = self.up.load(Ordering::SeqCst);
         if up {
             self.heads.lock().unwrap().push(head);
@@ -130,7 +136,11 @@ fn bench() -> Bench {
     );
     let mut master = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *master);
-    let (day, sky, outside) = (Duration::from_secs(DAY), Sky::new(), Outside::new());
+    let (day, sky, outside) = (
+        Duration::from_secs(DAY),
+        Sky::new(),
+        Outside::new(clock.clone()),
+    );
     let mut vault = Vault::open(
         master,
         *owner.verifying_key(),
@@ -612,4 +622,22 @@ fn late_heartbeats_do_not_buy_extra_time() {
         behind += 2;
     }
     panic!("a feed {behind} s behind is still believed");
+}
+/// The outside copy takes a moment to answer. A lease or the lever may run out in that moment.
+#[test]
+fn a_secret_is_not_used_if_time_runs_out_while_the_log_is_kept() {
+    let ttl = MAX_TTL.as_secs();
+    // The lease alone runs out in the first case, the lever as well in the second.
+    for (issued_at, want) in [(0, Error::Refused), (DAY - ttl, Error::Collapsed)] {
+        let mut b = bench();
+        b.forward(issued_at);
+        let mut l = b.lease::<ReadOnly>();
+        b.forward(ttl - 1);
+        let p = l.present_read(&b.machine, b"get");
+        b.outside.delay.forward(1);
+        let mut ran = false;
+        let out = b.vault.with_secret(&p, |_, _, _| ran = true);
+        assert_eq!(out, Err(want));
+        assert!(!ran);
+    }
 }

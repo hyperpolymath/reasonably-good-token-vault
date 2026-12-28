@@ -571,6 +571,14 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
         }
         live.next = n + 1;
         self.note_first(format!("used {slot:?} {access:?} write={} {who}", p.write))?;
+        // Keeping the line outside took time, so look at the clock again before anything leaves.
+        let still = self.tick().map(|_| self.leases.contains_key(&id));
+        if still != Ok(true) {
+            self.note(format!(
+                "refused, so the use above did not happen: too late, {who}"
+            ));
+            return Err(still.err().unwrap_or(Error::Refused));
+        }
         Ok(use_it(&slot, &p.op, &plain))
     }
 }
