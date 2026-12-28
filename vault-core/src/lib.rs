@@ -353,9 +353,10 @@ impl<C: Clock, B: Beacon> Vault<C, B> {
             .and_then(|rounds| self.beacon.period().checked_mul(rounds))
             .map_or(Duration::MAX, |after| self.reckoned.saturating_add(after))
     }
-    /// How far the vault's clock may have run ahead of the beacon's since the last reckoning.
+    /// How far the vault's clock may have run ahead of the beacon's since the last heartbeat. That
+    /// is when the reckoning was made. The round itself is older, and its age is not drift.
     fn drift(&self, now: Duration) -> Duration {
-        now.saturating_sub(self.reckoned) / DRIFT
+        now.saturating_sub(self.last_beat.1) / DRIFT
     }
     fn check_beat(&self, round: u64, signature: &Signature, now: Duration) -> Result<(), &str> {
         if round <= self.last_beat.0 {

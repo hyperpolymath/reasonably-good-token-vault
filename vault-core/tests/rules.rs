@@ -485,3 +485,24 @@ fn a_new_key_for_every_account_is_cheap() {
     println!("{n} fresh leases in {:?}", start.elapsed());
     assert_eq!(b.vault.live_leases(), n);
 }
+/// Late heartbeats are not a drifting clock. If their lateness were counted as drift each time, a
+/// beat for every round would let the feed run several per cent slow for ever.
+#[test]
+fn late_heartbeats_do_not_buy_extra_time() {
+    let mut b = bench();
+    b.clock.forward(200);
+    let mut behind = 200;
+    while behind <= PULSE_AGE.as_secs() + 10 {
+        for _ in 0..10 {
+            b.forward(PERIOD);
+            if b.beat().is_err() {
+                assert!(b.last_event().contains("stale"));
+                assert!(behind >= PULSE_AGE.as_secs() - PERIOD, "too strict");
+                return;
+            }
+        }
+        b.clock.forward(2);
+        behind += 2;
+    }
+    panic!("a feed {behind} s behind is still believed");
+}
