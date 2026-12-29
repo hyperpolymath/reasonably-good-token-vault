@@ -6,7 +6,7 @@ use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use vault_core::*;
 use zeroize::Zeroizing;
@@ -68,8 +68,44 @@ impl Beacon for Sky {
         out.then(|| self.pulse(round).value)
     }
 }
+/// A made-up outside copy that keeps every head it is given.
+#[derive(Clone)]
+struct Outside {
+    heads: Arc<Mutex<Vec<Head>>>,
+    up: Arc<AtomicBool>,
+    /// How many seconds each answer takes, on this clock.
+    delay: Hand,
+    clock: Hand,
+}
+impl Outside {
+    fn new(clock: Hand) -> Self {
+        Self {
+            heads: Arc::default(),
+            up: Arc::new(AtomicBool::new(true)),
+            delay: Hand::default(),
+            clock,
+        }
+    }
+    fn last(&self) -> Head {
+        *self.heads.lock().unwrap().last().unwrap()
+    }
+    fn cut(&self, up: bool) {
+        self.up.store(up, Ordering::SeqCst);
+    }
+}
+impl Witness for Outside {
+    fn keep(&mut self, head: Head) -> bool {
+        self.clock.forward(self.delay.now().as_secs());
+        let up = self.up.load(Ordering::SeqCst);
+        if up {
+            self.heads.lock().unwrap().push(head);
+        }
+        up
+    }
+}
 struct Bench {
-    vault: Vault<Hand, Sky>,
+    vault: Vault<Hand, Sky, Outside>,
+    outside: Outside,
     clock: Hand,
     sky: Sky,
     owner: SigningKey,
@@ -100,7 +136,11 @@ fn bench() -> Bench {
     );
     let mut master = Zeroizing::new([0u8; 32]);
     OsRng.fill_bytes(&mut *master);
-    let (day, sky) = (Duration::from_secs(DAY), Sky::new());
+    let (day, sky, outside) = (
+        Duration::from_secs(DAY),
+        Sky::new(),
+        Outside::new(clock.clone()),
+    );
     let mut vault = Vault::open(
         master,
         *owner.verifying_key(),
@@ -108,6 +148,7 @@ fn bench() -> Bench {
         day,
         clock.clone(),
         sky.clone(),
+        outside.clone(),
     )
     .unwrap();
     let (slot, ro, rw) = (slot("org", "me"), random(40), random(40));
@@ -121,6 +162,7 @@ fn bench() -> Bench {
     vault.allow("a1", &slot, Access::ReadWrite);
     Bench {
         vault,
+        outside,
         clock,
         sky,
         owner,
@@ -232,6 +274,7 @@ fn a_lease_dies_at_three_minutes_even_if_a_longer_life_is_asked_for() {
         hour * 24,
         b.clock.clone(),
         b.sky.clone(),
+        b.outside.clone(),
     );
     b.vault = v.unwrap();
     b.vault
@@ -403,7 +446,15 @@ fn a_vault_does_not_open_without_the_beacon() {
     b.sky.cut(false);
     let key = Zeroizing::new([7u8; 32]);
     let (owner, day) = (*b.owner.verifying_key(), Duration::from_secs(DAY));
-    let v = Vault::open(key, owner, MAX_TTL, day, b.clock.clone(), b.sky.clone());
+    let v = Vault::open(
+        key,
+        owner,
+        MAX_TTL,
+        day,
+        b.clock.clone(),
+        b.sky.clone(),
+        b.outside.clone(),
+    );
     assert_eq!(v.err(), Some(Error::Refused));
 }
 /// Clocks drift. An honest owner must not be shut out, whichever way the vault's clock is wrong,
@@ -485,6 +536,73 @@ fn a_new_key_for_every_account_is_cheap() {
     println!("{n} fresh leases in {:?}", start.elapsed());
     assert_eq!(b.vault.live_leases(), n);
 }
+#[test]
+fn cutting_the_end_off_the_log_shows() {
+    let mut b = bench();
+    let mut l = b.lease::<ReadOnly>();
+    let p = l.present_read(&b.machine, b"get");
+    b.matches(&p, b"").unwrap();
+    let (log, kept) = (b.vault.log().to_vec(), b.outside.last());
+    assert!(audit_complete(&log, &kept));
+    for n in 0..log.len() {
+        assert!(audit_intact(&log[..n]), "the chain alone sees nothing");
+        assert!(!audit_complete(&log[..n], &kept), "cut to {n} lines");
+    }
+    let mut altered = log.clone();
+    altered[1].event.push('x');
+    assert!(!audit_complete(&altered, &kept), "changed in the middle");
+    // Every line went outside, and an older head still fits the longer log.
+    let heads = b.outside.heads.lock().unwrap().clone();
+    assert_eq!(heads.len(), log.len());
+    assert!(heads.iter().all(|h| audit_complete(&log, h)));
+}
+/// Cut the end off, then let the vault's own code write a new, valid end that is just as long.
+#[test]
+fn a_new_end_in_place_of_the_old_one_shows() {
+    let (mut b, mut other) = (bench(), bench());
+    b.vault.revoke("a1");
+    b.vault.keep_log();
+    other.vault.revoke("a2");
+    let forged = other.vault.log().to_vec();
+    assert_eq!(forged.len(), b.vault.log().len());
+    assert_eq!(forged[0].hash, b.vault.log()[0].hash, "same start");
+    assert!(audit_intact(&forged));
+    assert!(!audit_complete(&forged, &b.outside.last()));
+}
+#[test]
+fn nothing_leaves_while_the_log_cannot_be_kept_outside() {
+    let mut b = bench();
+    let mut l = b.lease::<ReadOnly>();
+    let ro = b.ro.clone();
+    b.outside.cut(false);
+    let p = l.present_read(&b.machine, b"get");
+    let mut ran = false;
+    let out = b.vault.with_secret(&p, |_, _, _| ran = true);
+    assert_eq!(out, Err(Error::Refused));
+    assert!(!ran, "the secret was never handed over");
+    assert!(b.last_event().contains("did not happen"));
+    let m = *b.machine.verifying_key();
+    assert!(b.vault.issue::<ReadOnly>("a1", &b.slot, m).is_err());
+    assert_eq!(b.vault.live_leases(), 1, "no new lease was made");
+    let new = Secret::new(vec![1]);
+    assert!(b.vault.put(b.slot.clone(), Access::Read, new).is_err());
+    // When it is back, the next head covers what was missed, and the old credential is still there.
+    b.outside.cut(true);
+    let p = l.present_read(&b.machine, b"get");
+    assert_eq!(b.matches(&p, &ro), Ok(true));
+    assert!(audit_complete(b.vault.log(), &b.outside.last()));
+}
+/// Taking away must never wait for the outside copy.
+#[test]
+fn revoking_and_collapsing_work_without_the_outside_copy() {
+    let mut b = bench();
+    let _l = b.lease::<ReadOnly>();
+    b.outside.cut(false);
+    b.vault.revoke("a1");
+    assert_eq!(b.vault.live_leases(), 0);
+    b.forward(DAY);
+    assert!(!b.vault.is_open());
+}
 /// Late heartbeats are not a drifting clock. If their lateness were counted as drift each time, a
 /// beat for every round would let the feed run several per cent slow for ever.
 #[test]
@@ -505,4 +623,62 @@ fn late_heartbeats_do_not_buy_extra_time() {
         behind += 2;
     }
     panic!("a feed {behind} s behind is still believed");
+}
+/// The outside copy takes a moment to answer. A lease or the lever may run out in that moment.
+#[test]
+fn a_secret_is_not_used_if_time_runs_out_while_the_log_is_kept() {
+    let ttl = MAX_TTL.as_secs();
+    // The lease alone runs out in the first case, the lever as well in the second.
+    for (issued_at, want) in [(0, Error::Refused), (DAY - ttl, Error::Collapsed)] {
+        let mut b = bench();
+        b.forward(issued_at);
+        let mut l = b.lease::<ReadOnly>();
+        b.forward(ttl - 1);
+        let p = l.present_read(&b.machine, b"get");
+        b.outside.delay.forward(1);
+        let mut ran = false;
+        let out = b.vault.with_secret(&p, |_, _, _| ran = true);
+        assert_eq!(out, Err(want));
+        assert!(!ran);
+    }
+}
+/// The same wait must not hand out a lease that is already dead, or store into a fallen vault.
+#[test]
+fn nothing_is_issued_or_stored_if_time_runs_out_while_the_log_is_kept() {
+    let mut b = bench();
+    let m = *b.machine.verifying_key();
+    b.outside.delay.forward(MAX_TTL.as_secs());
+    let dead = b.vault.issue::<ReadOnly>("a1", &b.slot, m);
+    assert_eq!(dead.err(), Some(Error::Refused));
+    assert!(b.last_event().contains("did not happen"));
+    for store in [false, true] {
+        let mut b = bench();
+        b.forward(DAY - 1);
+        b.outside.delay.forward(1);
+        let out = if store {
+            let new = Secret::new(vec![1]);
+            b.vault.put(b.slot.clone(), Access::Read, new)
+        } else {
+            b.vault.issue::<ReadOnly>("a1", &b.slot, m).map(|_| ())
+        };
+        assert_eq!(out, Err(Error::Collapsed));
+        assert_eq!(b.vault.live_leases(), 0);
+    }
+}
+/// A slow outside copy must not hold up taking away. The line goes out afterwards.
+#[test]
+fn revoking_and_collapsing_never_wait_for_a_slow_outside_copy() {
+    let mut b = bench();
+    let _l = b.lease::<ReadOnly>();
+    b.outside.delay.forward(60);
+    let (start, sent) = (b.clock.now(), b.outside.last());
+    b.vault.revoke("a1");
+    b.vault.collapse("test");
+    assert_eq!(b.clock.now(), start, "neither waited");
+    assert_eq!(b.outside.last(), sent);
+    assert!(b.vault.keep_log());
+    let log = b.vault.log();
+    assert!(log.last().unwrap().event.contains("collapsed"));
+    assert!(audit_complete(log, &b.outside.last()));
+    assert!(!audit_complete(&log[..log.len() - 1], &b.outside.last()));
 }

@@ -8,6 +8,7 @@
 //! * Read-only and read-write are different stored credentials and different types.
 //! * If the owner stops signing heartbeats, the vault wipes its keys and stays shut.
 //! * A heartbeat covers a public random [`Beacon`] value, so it cannot be signed in advance.
+//! * The last log hash is kept outside by a [`Witness`]. Until it is, no secret is used.
 //!
 //! A read-only lease cannot ask to write. This does not compile:
 //! ```compile_fail
@@ -69,6 +70,23 @@ pub trait Beacon {
     fn latest(&self) -> Option<Pulse>;
     /// The value of one round, or `None` if it is not published yet or cannot be fetched.
     fn value(&self, round: u64) -> Option<[u8; 32]>;
+}
+
+/// How long the audit log is, and the hash of its last line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub lines: usize,
+    pub hash: [u8; 32],
+}
+/// Somewhere outside the vault that keeps the newest [`Head`], out of reach of whoever holds the
+/// log. Without it, cutting the end off the log does not show.
+///
+/// It must never go back to a shorter log. Keeping every head, not only the newest, also shows a
+/// log that was cut and then written on. It must answer promptly: the lever cannot fall while the
+/// vault waits.
+pub trait Witness {
+    /// True only once the head is safely kept.
+    fn keep(&mut self, head: Head) -> bool;
 }
 
 /// A secret value. It is wiped on drop and cannot be printed, copied or compared.
@@ -216,7 +234,8 @@ fn chain(previous: &[u8; 32], at: Duration, event: &str) -> [u8; 32] {
     h.update(event.as_bytes());
     h.finalize().into()
 }
-/// True if no line has been changed, removed from the middle, or reordered.
+/// True if no line has been changed, removed from the middle, or reordered. It cannot see that the
+/// end is missing: use [`audit_complete`] for that.
 pub fn audit_intact(log: &[Entry]) -> bool {
     let mut previous = [0u8; 32];
     log.iter().all(|e| {
@@ -224,6 +243,17 @@ pub fn audit_intact(log: &[Entry]) -> bool {
         previous = e.hash;
         ok
     })
+}
+/// True if the log is intact and still holds every line up to a head that was kept outside.
+pub fn audit_complete(log: &[Entry], kept: &Head) -> bool {
+    let there = log.get(..kept.lines).map(head_of);
+    audit_intact(log) && there == Some(*kept)
+}
+fn head_of(log: &[Entry]) -> Head {
+    Head {
+        lines: log.len(),
+        hash: log.last().map_or([0; 32], |e| e.hash),
+    }
 }
 
 struct Sealed {
@@ -240,9 +270,10 @@ struct Live {
     expires: Duration,
 }
 
-pub struct Vault<C: Clock, B: Beacon> {
+pub struct Vault<C: Clock, B: Beacon, W: Witness> {
     clock: C,
     beacon: B,
+    witness: W,
     owner: VerifyingKey,
     ttl: Duration,
     lever: Duration,
@@ -257,6 +288,8 @@ pub struct Vault<C: Clock, B: Beacon> {
     handles: HashMap<Uuid, (u64, u64)>,
     issued: u64,
     log: Vec<Entry>,
+    /// Whether the newest line is known to be kept outside.
+    kept: bool,
 }
 
 /// Names the exact place a ciphertext belongs, so it cannot be moved to another.
@@ -271,7 +304,7 @@ fn place(slot: &Slot, access: Access) -> Vec<u8> {
     out
 }
 
-impl<C: Clock, B: Beacon> Vault<C, B> {
+impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
     /// `master` should come from the owner's hardware key. `lever` is the longest silence allowed.
     /// A vault that cannot see the beacon does not open. Only rounds after this one can hold the
     /// lever, so nothing signed before the vault opened counts. A feed that is already behind at
@@ -283,12 +316,14 @@ impl<C: Clock, B: Beacon> Vault<C, B> {
         lever: Duration,
         clock: C,
         beacon: B,
+        witness: W,
     ) -> Result<Self, Error> {
         let round = beacon.latest().ok_or(Error::Refused)?.round;
         let now = clock.now();
         Ok(Self {
             clock,
             beacon,
+            witness,
             owner,
             ttl: ttl.min(MAX_TTL),
             lever,
@@ -301,14 +336,46 @@ impl<C: Clock, B: Beacon> Vault<C, B> {
             handles: HashMap::new(),
             issued: 0,
             log: Vec::new(),
+            kept: true,
         })
     }
 
-    fn note(&mut self, event: String) {
+    /// Record a line without sending it outside, for what must not wait.
+    fn note_here(&mut self, event: String) {
         let at = self.clock.now();
-        let previous = self.log.last().map_or([0; 32], |e| e.hash);
+        let previous = head_of(&self.log).hash;
         let hash = chain(&previous, at, &event);
         self.log.push(Entry { at, event, hash });
+        self.kept = false;
+    }
+    fn note(&mut self, event: String) {
+        self.note_here(event);
+        self.keep_log();
+    }
+    /// Record something before it happens. It may only go ahead if the line is kept outside.
+    /// One head covers every line before it, so a line missed earlier is covered too.
+    /// Keeping it takes time, so this looks at the clock again and gives the time now.
+    fn note_first(&mut self, event: String) -> Result<Duration, Error> {
+        self.note(event);
+        if !self.kept {
+            return Err(self.undone("log not kept outside"));
+        }
+        self.tick().inspect_err(|_| {
+            self.undone("too late");
+        })
+    }
+    fn undone(&mut self, why: &str) -> Error {
+        self.note(format!(
+            "refused, so the use or change above did not happen: {why}"
+        ));
+        Error::Refused
+    }
+    /// Send the head of the log outside, and wait for the answer. Call it after [`Vault::revoke`]
+    /// and [`Vault::collapse`]: they do not wait, so until then their last line could be cut off
+    /// without showing. True once every line is kept.
+    pub fn keep_log(&mut self) -> bool {
+        self.kept = self.witness.keep(head_of(&self.log));
+        self.kept
     }
     pub fn log(&self) -> &[Entry] {
         &self.log
@@ -321,7 +388,7 @@ impl<C: Clock, B: Beacon> Vault<C, B> {
             self.handles.clear();
             self.store.clear();
             self.allowed.clear();
-            self.note(format!("collapsed: {why}"));
+            self.note_here(format!("collapsed: {why}"));
         }
     }
     /// Every call comes through here first: check the lever, then drop what has expired.
@@ -406,7 +473,7 @@ impl<C: Clock, B: Beacon> Vault<C, B> {
                 },
             )
             .map_err(|_| Error::Refused)?;
-        self.note(format!("stored {slot:?} {access:?}"));
+        self.note_first(format!("stored {slot:?} {access:?}"))?;
         self.store
             .insert((slot, access), Sealed { nonce, ciphertext });
         Ok(())
@@ -416,13 +483,13 @@ impl<C: Clock, B: Beacon> Vault<C, B> {
         self.allowed.insert((agent.into(), slot.clone(), access));
         self.note(format!("allowed {agent} {slot:?} {access:?}"));
     }
-    /// Take everything away from one agent, at once.
+    /// Take everything away from one agent, at once. Call [`Vault::keep_log`] when done.
     pub fn revoke(&mut self, agent: &str) {
         self.allowed.retain(|(a, _, _)| a != agent);
         self.leases.retain(|_, l| l.agent != agent);
         let leases = &self.leases;
         self.handles.retain(|_, (id, _)| leases.contains_key(id));
-        self.note(format!("revoked {agent}"));
+        self.note_here(format!("revoked {agent}"));
     }
 
     /// A new key for one agent, on one machine, for one account, at one level of access.
@@ -445,6 +512,10 @@ impl<C: Clock, B: Beacon> Vault<C, B> {
         OsRng.fill_bytes(&mut *key);
         self.issued += 1;
         let id = self.issued;
+        let expires = now + self.ttl;
+        if self.note_first(format!("lease {id} {agent} {slot:?} {access:?}"))? >= expires {
+            return Err(self.undone("too late"));
+        }
         for n in 0..WINDOW {
             self.handles.insert(handle(&key, n), (id, n));
         }
@@ -457,10 +528,9 @@ impl<C: Clock, B: Beacon> Vault<C, B> {
                 machine,
                 key: key.clone(),
                 next: 0,
-                expires: now + self.ttl,
+                expires,
             },
         );
-        self.note(format!("lease {id} {agent} {slot:?} {access:?}"));
         Ok(Lease {
             key,
             next: 0,
@@ -523,7 +593,10 @@ impl<C: Clock, B: Beacon> Vault<C, B> {
             self.handles.insert(handle(&live.key, k), (id, k));
         }
         live.next = n + 1;
-        self.note(format!("used {slot:?} {access:?} write={} {who}", p.write));
+        self.note_first(format!("used {slot:?} {access:?} write={} {who}", p.write))?;
+        if !self.leases.contains_key(&id) {
+            return Err(self.undone("too late"));
+        }
         Ok(use_it(&slot, &p.op, &plain))
     }
 }
@@ -546,6 +619,11 @@ mod tests {
     }
 
     struct Still;
+    impl Witness for Still {
+        fn keep(&mut self, _: Head) -> bool {
+            true
+        }
+    }
     impl Clock for Still {
         fn now(&self) -> Duration {
             Duration::ZERO
@@ -573,7 +651,8 @@ mod tests {
         let (owner, machine) = (SigningKey::generate(), SigningKey::generate());
         let hour = Duration::from_secs(3600);
         let key = Zeroizing::new([3u8; 32]);
-        let mut v = Vault::open(key, *owner.verifying_key(), hour, hour, Still, Still).unwrap();
+        let mut v =
+            Vault::open(key, *owner.verifying_key(), hour, hour, Still, Still, Still).unwrap();
         let slot = |a: &str| Slot {
             org: "o".into(),
             account: a.into(),
