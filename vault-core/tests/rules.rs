@@ -561,6 +561,7 @@ fn cutting_the_end_off_the_log_shows() {
 fn a_new_end_in_place_of_the_old_one_shows() {
     let (mut b, mut other) = (bench(), bench());
     b.vault.revoke("a1");
+    b.vault.keep_log();
     other.vault.revoke("a2");
     let forged = other.vault.log().to_vec();
     assert_eq!(forged.len(), b.vault.log().len());
@@ -663,4 +664,21 @@ fn nothing_is_issued_or_stored_if_time_runs_out_while_the_log_is_kept() {
         assert_eq!(out, Err(Error::Collapsed));
         assert_eq!(b.vault.live_leases(), 0);
     }
+}
+/// A slow outside copy must not hold up taking away. The line goes out afterwards.
+#[test]
+fn revoking_and_collapsing_never_wait_for_a_slow_outside_copy() {
+    let mut b = bench();
+    let _l = b.lease::<ReadOnly>();
+    b.outside.delay.forward(60);
+    let (start, sent) = (b.clock.now(), b.outside.last());
+    b.vault.revoke("a1");
+    b.vault.collapse("test");
+    assert_eq!(b.clock.now(), start, "neither waited");
+    assert_eq!(b.outside.last(), sent);
+    assert!(b.vault.keep_log());
+    let log = b.vault.log();
+    assert!(log.last().unwrap().event.contains("collapsed"));
+    assert!(audit_complete(log, &b.outside.last()));
+    assert!(!audit_complete(&log[..log.len() - 1], &b.outside.last()));
 }

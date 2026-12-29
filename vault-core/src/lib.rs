@@ -340,12 +340,17 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
         })
     }
 
-    fn note(&mut self, event: String) {
+    /// Record a line without sending it outside, for what must not wait.
+    fn note_here(&mut self, event: String) {
         let at = self.clock.now();
         let previous = head_of(&self.log).hash;
         let hash = chain(&previous, at, &event);
         self.log.push(Entry { at, event, hash });
-        self.kept = self.witness.keep(head_of(&self.log));
+        self.kept = false;
+    }
+    fn note(&mut self, event: String) {
+        self.note_here(event);
+        self.keep_log();
     }
     /// Record something before it happens. It may only go ahead if the line is kept outside.
     /// One head covers every line before it, so a line missed earlier is covered too.
@@ -365,6 +370,13 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
         ));
         Error::Refused
     }
+    /// Send the head of the log outside, and wait for the answer. Call it after [`Vault::revoke`]
+    /// and [`Vault::collapse`]: they do not wait, so until then their last line could be cut off
+    /// without showing. True once every line is kept.
+    pub fn keep_log(&mut self) -> bool {
+        self.kept = self.witness.keep(head_of(&self.log));
+        self.kept
+    }
     pub fn log(&self) -> &[Entry] {
         &self.log
     }
@@ -376,7 +388,7 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
             self.handles.clear();
             self.store.clear();
             self.allowed.clear();
-            self.note(format!("collapsed: {why}"));
+            self.note_here(format!("collapsed: {why}"));
         }
     }
     /// Every call comes through here first: check the lever, then drop what has expired.
@@ -471,13 +483,13 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
         self.allowed.insert((agent.into(), slot.clone(), access));
         self.note(format!("allowed {agent} {slot:?} {access:?}"));
     }
-    /// Take everything away from one agent, at once.
+    /// Take everything away from one agent, at once. Call [`Vault::keep_log`] when done.
     pub fn revoke(&mut self, agent: &str) {
         self.allowed.retain(|(a, _, _)| a != agent);
         self.leases.retain(|_, l| l.agent != agent);
         let leases = &self.leases;
         self.handles.retain(|_, (id, _)| leases.contains_key(id));
-        self.note(format!("revoked {agent}"));
+        self.note_here(format!("revoked {agent}"));
     }
 
     /// A new key for one agent, on one machine, for one account, at one level of access.
