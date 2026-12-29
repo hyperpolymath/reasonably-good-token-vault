@@ -7,6 +7,8 @@
 //! * Each use is signed by the machine's own P-256 key, so a copied lease is no use elsewhere.
 //! * Read-only and read-write are different stored credentials and different types.
 //! * If the owner stops signing heartbeats, the vault wipes its keys and stays shut.
+//! * A heartbeat covers a public random [`Beacon`] value, so it cannot be signed in advance.
+//! * The last log hash is kept outside by a [`Witness`]. Until it is, no secret is used.
 //!
 //! A read-only lease cannot ask to write. This does not compile:
 //! ```compile_fail
@@ -39,10 +41,52 @@ use zeroize::Zeroizing;
 pub const MAX_TTL: Duration = Duration::from_secs(180);
 /// How many handles ahead the vault will accept, so a lost request does not strand an agent.
 const WINDOW: u64 = 8;
+/// How old a beacon value may be when a heartbeat signed over it arrives.
+pub const PULSE_AGE: Duration = Duration::from_secs(300);
+/// The vault's clock may run fast by one part in this many before good heartbeats are refused.
+const DRIFT: u32 = 1000;
 
 /// A clock that must never run backwards, and must keep counting while the machine sleeps.
 pub trait Clock {
     fn now(&self) -> Duration;
+}
+
+/// One published value of a public random beacon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pulse {
+    pub round: u64,
+    pub value: [u8; 32],
+}
+/// A public random beacon, such as drand. Nobody can know a value before it is published.
+///
+/// The vault trusts what this returns, so an implementation must check the beacon's own
+/// signature on every value first. When it cannot, or cannot reach the beacon, it returns `None`.
+/// It must never make a value up. It must also answer at once, from values already fetched: the
+/// lever cannot fall while the vault waits.
+pub trait Beacon {
+    /// The fixed time between one round and the next.
+    fn period(&self) -> Duration;
+    /// The newest round published.
+    fn latest(&self) -> Option<Pulse>;
+    /// The value of one round, or `None` if it is not published yet or cannot be fetched.
+    fn value(&self, round: u64) -> Option<[u8; 32]>;
+}
+
+/// How long the audit log is, and the hash of its last line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Head {
+    pub lines: usize,
+    pub hash: [u8; 32],
+}
+/// Somewhere outside the vault that keeps the newest [`Head`], out of reach of whoever holds the
+/// log. Without it, cutting the end off the log does not show.
+///
+/// It must never go back to a shorter log. Keeping every head, not only the newest, also shows a
+/// log that was cut and then written on. It must answer promptly: the lever cannot fall while the
+/// vault waits.
+pub trait Witness {
+    /// True only once the head is safely kept.
+    fn keep(&mut self, head: Head) -> bool;
 }
 
 /// A secret value. It is wiped on drop and cannot be printed, copied or compared.
@@ -122,9 +166,15 @@ fn signed_bytes(handle: &Uuid, write: bool, op: &[u8]) -> Vec<u8> {
     m
 }
 
-/// What the owner's hardware key signs to say "I am still here".
-pub fn heartbeat_bytes(beat: u64) -> Vec<u8> {
-    [b"rgtv/heartbeat/v1".as_slice(), &beat.to_be_bytes()].concat()
+/// What the owner's hardware key signs to say "I am still here". The beacon value proves that it
+/// was signed after that round was published. Sign the latest round.
+pub fn heartbeat_bytes(pulse: &Pulse) -> Vec<u8> {
+    [
+        b"rgtv/heartbeat/v2".as_slice(),
+        &pulse.round.to_be_bytes(),
+        &pulse.value,
+    ]
+    .concat()
 }
 
 /// One use of a lease, as it goes over the wire.
@@ -184,7 +234,8 @@ fn chain(previous: &[u8; 32], at: Duration, event: &str) -> [u8; 32] {
     h.update(event.as_bytes());
     h.finalize().into()
 }
-/// True if no line has been changed, removed from the middle, or reordered.
+/// True if no line has been changed, removed from the middle, or reordered. It cannot see that the
+/// end is missing: use [`audit_complete`] for that.
 pub fn audit_intact(log: &[Entry]) -> bool {
     let mut previous = [0u8; 32];
     log.iter().all(|e| {
@@ -192,6 +243,17 @@ pub fn audit_intact(log: &[Entry]) -> bool {
         previous = e.hash;
         ok
     })
+}
+/// True if the log is intact and still holds every line up to a head that was kept outside.
+pub fn audit_complete(log: &[Entry], kept: &Head) -> bool {
+    let there = log.get(..kept.lines).map(head_of);
+    audit_intact(log) && there == Some(*kept)
+}
+fn head_of(log: &[Entry]) -> Head {
+    Head {
+        lines: log.len(),
+        hash: log.last().map_or([0; 32], |e| e.hash),
+    }
 }
 
 struct Sealed {
@@ -208,12 +270,17 @@ struct Live {
     expires: Duration,
 }
 
-pub struct Vault<C: Clock> {
+pub struct Vault<C: Clock, B: Beacon, W: Witness> {
     clock: C,
+    beacon: B,
+    witness: W,
     owner: VerifyingKey,
     ttl: Duration,
     lever: Duration,
+    /// The round last signed, and when that heartbeat arrived.
     last_beat: (u64, Duration),
+    /// The vault's reckoning of when that round came out.
+    reckoned: Duration,
     master: Option<Zeroizing<[u8; 32]>>,
     store: BTreeMap<(Slot, Access), Sealed>,
     allowed: BTreeSet<(String, Slot, Access)>,
@@ -221,6 +288,8 @@ pub struct Vault<C: Clock> {
     handles: HashMap<Uuid, (u64, u64)>,
     issued: u64,
     log: Vec<Entry>,
+    /// Whether the newest line is known to be kept outside.
+    kept: bool,
 }
 
 /// Names the exact place a ciphertext belongs, so it cannot be moved to another.
@@ -235,22 +304,31 @@ fn place(slot: &Slot, access: Access) -> Vec<u8> {
     out
 }
 
-impl<C: Clock> Vault<C> {
+impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
     /// `master` should come from the owner's hardware key. `lever` is the longest silence allowed.
+    /// A vault that cannot see the beacon does not open. Only rounds after this one can hold the
+    /// lever, so nothing signed before the vault opened counts. A feed that is already behind at
+    /// this moment cannot be told from a good one here, and stays that far behind unnoticed.
     pub fn open(
         master: Zeroizing<[u8; 32]>,
         owner: VerifyingKey,
         ttl: Duration,
         lever: Duration,
         clock: C,
-    ) -> Self {
+        beacon: B,
+        witness: W,
+    ) -> Result<Self, Error> {
+        let round = beacon.latest().ok_or(Error::Refused)?.round;
         let now = clock.now();
-        Self {
+        Ok(Self {
             clock,
+            beacon,
+            witness,
             owner,
             ttl: ttl.min(MAX_TTL),
             lever,
-            last_beat: (0, now),
+            last_beat: (round, now),
+            reckoned: now,
             master: Some(master),
             store: BTreeMap::new(),
             allowed: BTreeSet::new(),
@@ -258,14 +336,46 @@ impl<C: Clock> Vault<C> {
             handles: HashMap::new(),
             issued: 0,
             log: Vec::new(),
-        }
+            kept: true,
+        })
     }
 
-    fn note(&mut self, event: String) {
+    /// Record a line without sending it outside, for what must not wait.
+    fn note_here(&mut self, event: String) {
         let at = self.clock.now();
-        let previous = self.log.last().map_or([0; 32], |e| e.hash);
+        let previous = head_of(&self.log).hash;
         let hash = chain(&previous, at, &event);
         self.log.push(Entry { at, event, hash });
+        self.kept = false;
+    }
+    fn note(&mut self, event: String) {
+        self.note_here(event);
+        self.keep_log();
+    }
+    /// Record something before it happens. It may only go ahead if the line is kept outside.
+    /// One head covers every line before it, so a line missed earlier is covered too.
+    /// Keeping it takes time, so this looks at the clock again and gives the time now.
+    fn note_first(&mut self, event: String) -> Result<Duration, Error> {
+        self.note(event);
+        if !self.kept {
+            return Err(self.undone("log not kept outside"));
+        }
+        self.tick().inspect_err(|_| {
+            self.undone("too late");
+        })
+    }
+    fn undone(&mut self, why: &str) -> Error {
+        self.note(format!(
+            "refused, so the use or change above did not happen: {why}"
+        ));
+        Error::Refused
+    }
+    /// Send the head of the log outside, and wait for the answer. Call it after [`Vault::revoke`]
+    /// and [`Vault::collapse`]: they do not wait, so until then their last line could be cut off
+    /// without showing. True once every line is kept.
+    pub fn keep_log(&mut self) -> bool {
+        self.kept = self.witness.keep(head_of(&self.log));
+        self.kept
     }
     pub fn log(&self) -> &[Entry] {
         &self.log
@@ -278,7 +388,7 @@ impl<C: Clock> Vault<C> {
             self.handles.clear();
             self.store.clear();
             self.allowed.clear();
-            self.note(format!("collapsed: {why}"));
+            self.note_here(format!("collapsed: {why}"));
         }
     }
     /// Every call comes through here first: check the lever, then drop what has expired.
@@ -302,20 +412,50 @@ impl<C: Clock> Vault<C> {
         self.leases.len()
     }
 
-    /// Only the owner's key can hold the lever, and an old heartbeat cannot be played back.
-    pub fn heartbeat(&mut self, beat: u64, signature: &Signature) -> Result<(), Error> {
+    /// The vault's own reckoning of when a round came out, by its own clock. It does not ask the
+    /// beacon, so a feed that is frozen or replayed slowly cannot make an old round look new.
+    fn published(&self, round: u64) -> Duration {
+        u32::try_from(round.saturating_sub(self.last_beat.0))
+            .ok()
+            .and_then(|rounds| self.beacon.period().checked_mul(rounds))
+            .map_or(Duration::MAX, |after| self.reckoned.saturating_add(after))
+    }
+    /// How far the vault's clock may have run ahead of the beacon's since the last heartbeat. That
+    /// is when the reckoning was made. The round itself is older, and its age is not drift.
+    fn drift(&self, now: Duration) -> Duration {
+        now.saturating_sub(self.last_beat.1) / DRIFT
+    }
+    fn check_beat(&self, round: u64, signature: &Signature, now: Duration) -> Result<(), &str> {
+        if round <= self.last_beat.0 {
+            return Err("round already used or older");
+        }
+        let allowed = PULSE_AGE + self.drift(now);
+        if now > self.published(round).saturating_add(allowed) {
+            return Err("stale round");
+        }
+        let value = self
+            .beacon
+            .value(round)
+            .ok_or("beacon unreachable, or round not published")?;
+        self.owner
+            .verify(&heartbeat_bytes(&Pulse { round, value }), signature)
+            .map_err(|_| "wrong key or wrong beacon value")
+    }
+    /// Only the owner's key can hold the lever, and only with a beacon value that is new to the
+    /// vault and not stale: see [`PULSE_AGE`]. If the beacon cannot be reached the heartbeat is
+    /// refused and the lever keeps falling.
+    pub fn heartbeat(&mut self, round: u64, signature: &Signature) -> Result<(), Error> {
         let now = self.tick()?;
-        let fresh = beat > self.last_beat.0;
-        if !fresh
-            || self
-                .owner
-                .verify(&heartbeat_bytes(beat), signature)
-                .is_err()
-        {
-            self.note("heartbeat refused".into());
+        if let Err(why) = self.check_beat(round, signature, now) {
+            let event = format!("heartbeat refused: {why}");
+            self.note(event);
             return Err(Error::Refused);
         }
-        self.last_beat = (beat, now);
+        // Reckon from this round next time, so the allowance for drift does not pile up. Never put
+        // it later than that allowance, or a slow feed would gain a little with each heartbeat.
+        let latest = self.published(round).saturating_add(self.drift(now));
+        self.reckoned = latest.min(now);
+        self.last_beat = (round, now);
         Ok(())
     }
 
@@ -326,14 +466,14 @@ impl<C: Clock> Vault<C> {
         OsRng.fill_bytes(&mut nonce);
         let ciphertext = XChaCha20Poly1305::new((&**master).into())
             .encrypt(
-                XNonce::from_slice(&nonce),
+                &XNonce::from(nonce),
                 Payload {
                     msg: &secret.0,
                     aad: &place(&slot, access),
                 },
             )
             .map_err(|_| Error::Refused)?;
-        self.note(format!("stored {slot:?} {access:?}"));
+        self.note_first(format!("stored {slot:?} {access:?}"))?;
         self.store
             .insert((slot, access), Sealed { nonce, ciphertext });
         Ok(())
@@ -343,13 +483,13 @@ impl<C: Clock> Vault<C> {
         self.allowed.insert((agent.into(), slot.clone(), access));
         self.note(format!("allowed {agent} {slot:?} {access:?}"));
     }
-    /// Take everything away from one agent, at once.
+    /// Take everything away from one agent, at once. Call [`Vault::keep_log`] when done.
     pub fn revoke(&mut self, agent: &str) {
         self.allowed.retain(|(a, _, _)| a != agent);
         self.leases.retain(|_, l| l.agent != agent);
         let leases = &self.leases;
         self.handles.retain(|_, (id, _)| leases.contains_key(id));
-        self.note(format!("revoked {agent}"));
+        self.note_here(format!("revoked {agent}"));
     }
 
     /// A new key for one agent, on one machine, for one account, at one level of access.
@@ -372,6 +512,10 @@ impl<C: Clock> Vault<C> {
         OsRng.fill_bytes(&mut *key);
         self.issued += 1;
         let id = self.issued;
+        let expires = now + self.ttl;
+        if self.note_first(format!("lease {id} {agent} {slot:?} {access:?}"))? >= expires {
+            return Err(self.undone("too late"));
+        }
         for n in 0..WINDOW {
             self.handles.insert(handle(&key, n), (id, n));
         }
@@ -384,10 +528,9 @@ impl<C: Clock> Vault<C> {
                 machine,
                 key: key.clone(),
                 next: 0,
-                expires: now + self.ttl,
+                expires,
             },
         );
-        self.note(format!("lease {id} {agent} {slot:?} {access:?}"));
         Ok(Lease {
             key,
             next: 0,
@@ -431,7 +574,7 @@ impl<C: Clock> Vault<C> {
             .ok_or(Error::Refused)?;
         let master = self.master.as_ref().ok_or(Error::Collapsed)?;
         let opened = XChaCha20Poly1305::new((&**master).into()).decrypt(
-            XNonce::from_slice(&sealed.nonce),
+            &XNonce::from(sealed.nonce),
             Payload {
                 msg: &sealed.ciphertext,
                 aad: &place(&slot, access),
@@ -450,7 +593,10 @@ impl<C: Clock> Vault<C> {
             self.handles.insert(handle(&live.key, k), (id, k));
         }
         live.next = n + 1;
-        self.note(format!("used {slot:?} {access:?} write={} {who}", p.write));
+        self.note_first(format!("used {slot:?} {access:?} write={} {who}", p.write))?;
+        if !self.leases.contains_key(&id) {
+            return Err(self.undone("too late"));
+        }
         Ok(use_it(&slot, &p.op, &plain))
     }
 }
@@ -458,12 +604,13 @@ impl<C: Clock> Vault<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use p256::elliptic_curve::Generate;
 
     /// The padded key must give standard HMAC-SHA-256, not something of our own.
     #[test]
     fn the_handle_is_standard_hmac() {
         let key = [9u8; 32];
-        let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).unwrap();
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(&key).unwrap();
         mac.update(b"rgtv/handle/v1");
         mac.update(&5u64.to_be_bytes());
         let mut half = [0u8; 16];
@@ -472,22 +619,40 @@ mod tests {
     }
 
     struct Still;
+    impl Witness for Still {
+        fn keep(&mut self, _: Head) -> bool {
+            true
+        }
+    }
     impl Clock for Still {
         fn now(&self) -> Duration {
             Duration::ZERO
         }
     }
 
+    impl Beacon for Still {
+        fn period(&self) -> Duration {
+            Duration::from_secs(3)
+        }
+        fn latest(&self) -> Option<Pulse> {
+            Some(Pulse {
+                round: 1,
+                value: [0; 32],
+            })
+        }
+        fn value(&self, _: u64) -> Option<[u8; 32]> {
+            None
+        }
+    }
+
     /// Someone who can edit the store swaps one account's ciphertext into another's place.
     #[test]
     fn a_stored_credential_cannot_be_moved_to_another_account() {
-        let (owner, machine) = (
-            SigningKey::random(&mut OsRng),
-            SigningKey::random(&mut OsRng),
-        );
+        let (owner, machine) = (SigningKey::generate(), SigningKey::generate());
         let hour = Duration::from_secs(3600);
         let key = Zeroizing::new([3u8; 32]);
-        let mut v = Vault::open(key, *owner.verifying_key(), hour, hour, Still);
+        let mut v =
+            Vault::open(key, *owner.verifying_key(), hour, hour, Still, Still, Still).unwrap();
         let slot = |a: &str| Slot {
             org: "o".into(),
             account: a.into(),

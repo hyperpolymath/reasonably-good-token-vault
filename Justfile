@@ -35,6 +35,7 @@ build-worker:
 test:
     cargo test --manifest-path vault-broker/Cargo.toml
     cargo test --manifest-path rgtv-cli/Cargo.toml
+    cargo test --manifest-path vault-core/Cargo.toml
 
 # Run clippy + fmt check for all Rust crates
 check:
@@ -42,6 +43,8 @@ check:
     cargo clippy --manifest-path vault-broker/Cargo.toml -- -D warnings
     cargo fmt --manifest-path rgtv-cli/Cargo.toml --check
     cargo clippy --manifest-path rgtv-cli/Cargo.toml -- -D warnings
+    cargo fmt --manifest-path vault-core/Cargo.toml --check
+    cargo clippy --manifest-path vault-core/Cargo.toml --all-targets -- -D warnings
 
 # Format all Rust source
 fmt:
