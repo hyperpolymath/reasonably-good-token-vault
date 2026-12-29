@@ -349,13 +349,21 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
     }
     /// Record something before it happens. It may only go ahead if the line is kept outside.
     /// One head covers every line before it, so a line missed earlier is covered too.
-    fn note_first(&mut self, event: String) -> Result<(), Error> {
+    /// Keeping it takes time, so this looks at the clock again and gives the time now.
+    fn note_first(&mut self, event: String) -> Result<Duration, Error> {
         self.note(event);
-        if self.kept {
-            return Ok(());
+        if !self.kept {
+            return Err(self.undone("log not kept outside"));
         }
-        self.note("refused, so the line above did not happen: log not kept outside".into());
-        Err(Error::Refused)
+        self.tick().inspect_err(|_| {
+            self.undone("too late");
+        })
+    }
+    fn undone(&mut self, why: &str) -> Error {
+        self.note(format!(
+            "refused, so the use or change above did not happen: {why}"
+        ));
+        Error::Refused
     }
     pub fn log(&self) -> &[Entry] {
         &self.log
@@ -492,7 +500,10 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
         OsRng.fill_bytes(&mut *key);
         self.issued += 1;
         let id = self.issued;
-        self.note_first(format!("lease {id} {agent} {slot:?} {access:?}"))?;
+        let expires = now + self.ttl;
+        if self.note_first(format!("lease {id} {agent} {slot:?} {access:?}"))? >= expires {
+            return Err(self.undone("too late"));
+        }
         for n in 0..WINDOW {
             self.handles.insert(handle(&key, n), (id, n));
         }
@@ -505,7 +516,7 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
                 machine,
                 key: key.clone(),
                 next: 0,
-                expires: now + self.ttl,
+                expires,
             },
         );
         Ok(Lease {
@@ -571,13 +582,8 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
         }
         live.next = n + 1;
         self.note_first(format!("used {slot:?} {access:?} write={} {who}", p.write))?;
-        // Keeping the line outside took time, so look at the clock again before anything leaves.
-        let still = self.tick().map(|_| self.leases.contains_key(&id));
-        if still != Ok(true) {
-            self.note(format!(
-                "refused, so the use above did not happen: too late, {who}"
-            ));
-            return Err(still.err().unwrap_or(Error::Refused));
+        if !self.leases.contains_key(&id) {
+            return Err(self.undone("too late"));
         }
         Ok(use_it(&slot, &p.op, &plain))
     }

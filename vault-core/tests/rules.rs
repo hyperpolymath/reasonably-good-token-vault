@@ -641,3 +641,26 @@ fn a_secret_is_not_used_if_time_runs_out_while_the_log_is_kept() {
         assert!(!ran);
     }
 }
+/// The same wait must not hand out a lease that is already dead, or store into a fallen vault.
+#[test]
+fn nothing_is_issued_or_stored_if_time_runs_out_while_the_log_is_kept() {
+    let mut b = bench();
+    let m = *b.machine.verifying_key();
+    b.outside.delay.forward(MAX_TTL.as_secs());
+    let dead = b.vault.issue::<ReadOnly>("a1", &b.slot, m);
+    assert_eq!(dead.err(), Some(Error::Refused));
+    assert!(b.last_event().contains("did not happen"));
+    for store in [false, true] {
+        let mut b = bench();
+        b.forward(DAY - 1);
+        b.outside.delay.forward(1);
+        let out = if store {
+            let new = Secret::new(vec![1]);
+            b.vault.put(b.slot.clone(), Access::Read, new)
+        } else {
+            b.vault.issue::<ReadOnly>("a1", &b.slot, m).map(|_| ())
+        };
+        assert_eq!(out, Err(Error::Collapsed));
+        assert_eq!(b.vault.live_leases(), 0);
+    }
+}
