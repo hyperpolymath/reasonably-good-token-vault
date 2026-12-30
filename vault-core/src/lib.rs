@@ -201,9 +201,6 @@ impl Scope for ReadWrite {
     const ACCESS: Access = Access::ReadWrite;
 }
 
-/// Starts a log line that takes back the line before it.
-const UNDONE: &str = "refused, so the use or change above did not happen";
-
 /// The next handle: a UUIDv8 whose 122 free bits come from HMAC-SHA-256.
 fn handle(key: &[u8; 32], counter: u64) -> Uuid {
     // HMAC pads a short key with zeros to 64 bytes. Doing it here leaves no error to handle.
@@ -491,7 +488,9 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
         })
     }
     fn undone(&mut self, why: &str) -> Error {
-        self.note(format!("{UNDONE}: {why}"));
+        self.note(format!(
+            "refused, so the use or change above did not happen: {why}"
+        ));
         Error::Refused
     }
     /// Send the head of the log outside, and wait for the answer. Call it after [`Vault::revoke`]
@@ -612,9 +611,9 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
     /// inside it too. The master key is not, and neither are leases or permissions.
     ///
     /// `write` must put the block in a new place beside the older ones, and return true only once it
-    /// is safely there. After `Ok`, remove the older ones. After an error, remove nothing: the log
-    /// may already name the new block, and there may be no way to take that back until the outside
-    /// copy answers again. [`Vault::restore`] takes whichever block the log names.
+    /// is safely there. After `Ok`, remove the older ones. After an error, remove nothing: only the
+    /// outside copy knows whether the new block was named in time, and it may not be answering.
+    /// [`Vault::restore`] takes whichever block it has proof of.
     pub fn save(&mut self, write: impl FnOnce(&[u8]) -> bool) -> Result<(), Error> {
         self.tick()?;
         let master = self.master.as_ref().ok_or(Error::Collapsed)?;
@@ -637,11 +636,12 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
     }
     /// Fill a vault that was just opened from a save and the log that goes with it.
     ///
-    /// The log must reach the newest head kept outside, and the save must be the last one it
-    /// names, so an older save or a cut log is refused. A log that ends in a collapse is refused
+    /// The log must reach the newest head kept outside, and the save must be the last one named up
+    /// to there, so an older save or a cut log is refused. Anybody with the disk could have written
+    /// the lines after that head, so they are left out. A log that ends in a collapse is refused
     /// for good. Permissions are not saved, so a restore cannot bring back one that was revoked:
     /// call [`Vault::allow`] again for each. If this fails, open a new vault before trying again.
-    pub fn restore(&mut self, save: &[u8], log: Vec<Entry>) -> Result<(), Error> {
+    pub fn restore(&mut self, save: &[u8], mut log: Vec<Entry>) -> Result<(), Error> {
         self.tick()?;
         if !self.log.is_empty() {
             return Err(Error::Refused);
@@ -650,21 +650,14 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
         if !audit_complete(&log, &newest) || log.iter().any(|e| e.event.starts_with("collapsed")) {
             return Err(Error::Refused);
         }
-        // Leave out each line that the next one takes back.
-        let next = log.iter().skip(1).map(Some).chain([None]);
-        let done: Vec<&str> = log
-            .iter()
-            .zip(next)
-            .filter(|(_, next)| !next.is_some_and(|n| n.event.starts_with(UNDONE)))
-            .map(|(e, _)| e.event.as_str())
-            .collect();
-        let last = done.iter().rposition(|e| e.starts_with("saved "));
-        let last = last.ok_or(Error::Refused)?;
-        if done[last] != format!("saved {}", fingerprint(save)) {
+        let unproven = log.split_off(newest.lines).len();
+        let last = log.iter().rposition(|e| e.event.starts_with("saved "));
+        let (_, since) = log.split_at(last.ok_or(Error::Refused)?);
+        if since[0].event != format!("saved {}", fingerprint(save)) {
             return Err(Error::Refused);
         }
-        let missing = done[last..].iter().filter(|e| e.starts_with("stored "));
-        let missing = missing.count();
+        let stored = since.iter().filter(|e| e.event.starts_with("stored "));
+        let missing = stored.count();
         let master = self.master.as_ref().ok_or(Error::Collapsed)?;
         let (nonce, sealed) = save.split_first_chunk::<24>().ok_or(Error::Refused)?;
         let plain = XChaCha20Poly1305::new((&**master).into())
@@ -680,7 +673,7 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
         self.sent = newest.lines;
         self.log = log;
         self.note_first(format!(
-            "restored {} credentials, {missing} stored after the save are missing",
+            "restored {} credentials; {missing} stored since the save may be missing; {unproven} unproven log lines left out",
             store.len()
         ))?;
         self.store = store;

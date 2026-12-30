@@ -82,6 +82,8 @@ struct Outside {
     up: Arc<AtomicBool>,
     /// It can still be written to, but not read.
     blind: Arc<AtomicBool>,
+    /// It keeps what it is given, but its answer is lost.
+    deaf: Arc<AtomicBool>,
     /// How many seconds each answer takes, on this clock.
     delay: Hand,
     clock: Hand,
@@ -93,6 +95,7 @@ impl Outside {
             disk: Arc::default(),
             up: Arc::new(AtomicBool::new(true)),
             blind: Arc::default(),
+            deaf: Arc::default(),
             delay: Hand::default(),
             clock,
         }
@@ -117,7 +120,7 @@ impl Witness for Outside {
         if ok {
             heads.push(head);
         }
-        ok
+        ok && !self.deaf.load(Ordering::SeqCst)
     }
     fn newest(&self) -> Option<Head> {
         let up = self.up.load(Ordering::SeqCst) && !self.blind.load(Ordering::SeqCst);
@@ -918,21 +921,6 @@ fn an_older_save_is_refused_even_with_the_log_cut_to_fit() {
 fn old_line(log: &[Entry]) -> &Entry {
     log.iter().find(|e| e.event.starts_with("saved")).unwrap()
 }
-#[test]
-fn a_failed_save_leaves_the_one_before_it_good() {
-    // The disk is full, or the outside copy cannot be reached.
-    for disk_full in [true, false] {
-        let mut b = bench();
-        let good = b.save();
-        b.outside.cut(disk_full);
-        assert_eq!(b.vault.save(|_| !disk_full), Err(Error::Refused));
-        b.outside.cut(true);
-        assert!(b.vault.keep_log());
-        let log = b.log_on_disk();
-        assert_eq!(b.restart(&good, log), Ok(()), "disk full: {disk_full}");
-        assert!(b.still_works());
-    }
-}
 /// The power goes at the worst moments. One of the two saves on the disk must always open.
 #[test]
 fn a_crash_during_a_save_never_locks_the_owner_out() {
@@ -945,43 +933,63 @@ fn a_crash_during_a_save_never_locks_the_owner_out() {
     assert_eq!(b.restart(&new, log.clone()), Err(Error::Refused));
     assert_eq!(b.restart(&old, log), Ok(()));
     assert!(b.still_works());
-    // After the line is on the disk, before the head is outside. The log is ahead of the head.
+    // After the line is on the disk, before the head is outside. Nothing proves the line,
+    // so the older block is the one that opens.
     let mut b = bench();
-    let _old = b.save();
+    let old = b.save();
     let heads = b.outside.heads.lock().unwrap().clone();
     let new = b.save();
     let log = b.log_on_disk();
     *b.outside.heads.lock().unwrap() = heads;
-    assert_eq!(b.restart(&new, log), Ok(()));
+    assert_eq!(b.restart(&new, log.clone()), Err(Error::Refused));
+    assert_eq!(b.restart(&old, log), Ok(()));
     assert!(b.still_works());
 }
-/// The outside copy goes away in the middle of a save and never comes back before the restart. The
-/// log on the disk may or may not hold the line that takes the save back. The caller kept both.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trouble {
+    DiskFull,
+    OutsideGone,
+    /// It comes back later, and the log is sent again.
+    OutsideGoneForAWhile,
+    /// It keeps the head, but its answer never arrives.
+    AnswerLost,
+}
+/// The caller keeps both blocks after an error. Whatever went wrong, exactly one of them opens.
 #[test]
 fn after_a_failed_save_one_of_the_two_blocks_always_opens() {
-    for taken_back in [true, false] {
+    use Trouble::*;
+    for (trouble, new_opens) in [
+        (DiskFull, false),
+        (OutsideGone, false),
+        (OutsideGoneForAWhile, true),
+        (AnswerLost, true),
+    ] {
         let mut b = bench();
         let old = b.save();
         let mut new = Vec::new();
-        b.outside.cut(false);
+        b.outside
+            .cut(!matches!(trouble, OutsideGone | OutsideGoneForAWhile));
+        b.outside
+            .deaf
+            .store(trouble == AnswerLost, Ordering::SeqCst);
         let failed = b.vault.save(|bytes| {
             new = bytes.to_vec();
-            true
+            trouble != DiskFull
         });
         assert_eq!(failed, Err(Error::Refused));
-        let mut log = b.log_on_disk();
-        assert!(log.last().unwrap().event.contains("did not happen"));
-        if !taken_back {
-            log.pop();
-        }
         b.outside.cut(true);
+        b.outside.deaf.store(false, Ordering::SeqCst);
+        if trouble == OutsideGoneForAWhile {
+            assert!(b.vault.keep_log());
+        }
+        let log = b.log_on_disk();
         let opened = [&old, &new].map(|save| {
             let heads = b.outside.heads.lock().unwrap().clone();
             let out = b.restart(save, log.clone()).is_ok() && b.still_works();
             *b.outside.heads.lock().unwrap() = heads;
             out
         });
-        assert_eq!(opened, [taken_back, !taken_back]);
+        assert_eq!(opened, [!new_opens, new_opens], "{trouble:?}");
     }
 }
 #[test]
@@ -1031,7 +1039,7 @@ fn a_restore_says_how_many_credentials_the_save_does_not_have() {
     }
     let log = b.log_on_disk();
     assert_eq!(b.restart(&save, log), Ok(()));
-    let said = "restored 2 credentials, 2 stored after the save are missing";
+    let said = "restored 2 credentials; 2 stored since the save may be missing; 0 unproven log lines left out";
     assert_eq!(b.last_event(), said);
 }
 #[test]
@@ -1071,5 +1079,38 @@ fn odd_names_and_every_kind_survive_a_restart() {
         let mut l = b.vault.issue::<ReadOnly>("a1", s, m).unwrap();
         let p = l.present_read(&b.machine, b"");
         assert_eq!(b.matches(&p, &vec![i as u8; i]), Ok(true), "{s:?}");
+    }
+}
+/// The chain has no key, so anybody can add lines that fit. Lines past the newest head kept outside
+/// must not choose the save.
+#[test]
+fn a_forged_end_of_the_log_cannot_bring_back_an_older_save() {
+    let mut b = bench();
+    let old = b.save();
+    let old_name = old_line(&b.log_on_disk()).event.clone();
+    b.vault.revoke("a1");
+    let new = b.save();
+    let log = b.log_on_disk();
+    let takes_back = "refused, so the use or change above did not happen: made up";
+    for lines in [vec![old_name.as_str()], vec![takes_back]] {
+        let mut forged = log.clone();
+        for event in lines {
+            let mut h = Sha256::new();
+            h.update(forged.last().unwrap().hash);
+            h.update(Duration::ZERO.as_nanos().to_be_bytes());
+            h.update(event.as_bytes());
+            forged.push(Entry {
+                at: Duration::ZERO,
+                event: event.into(),
+                hash: h.finalize().into(),
+            });
+        }
+        assert!(audit_complete(&forged, &b.outside.last()), "it fits");
+        assert_eq!(b.restart(&old, forged.clone()), Err(Error::Refused));
+        let heads = b.outside.heads.lock().unwrap().clone();
+        assert_eq!(b.restart(&new, forged), Ok(()));
+        let made_up = |e: &Entry| e.event.contains("made up");
+        assert!(!b.vault.log().iter().any(made_up), "nor does it stay");
+        *b.outside.heads.lock().unwrap() = heads;
     }
 }
