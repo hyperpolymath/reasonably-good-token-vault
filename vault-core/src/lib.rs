@@ -9,6 +9,8 @@
 //! * If the owner stops signing heartbeats, the vault wipes its keys and stays shut.
 //! * A heartbeat covers a public random value from [`Drand`], so it cannot be signed in advance.
 //! * The last log hash is kept outside by a [`Witness`]. Until it is, no secret is used.
+//! * The store is saved only as ciphertext. Only the newest save can be restored, and no agent's
+//!   permission comes back with it.
 //!
 //! A read-only lease cannot ask to write. This does not compile:
 //! ```compile_fail
@@ -123,7 +125,7 @@ impl<F: Feed> Drand<F> {
 }
 
 /// How long the audit log is, and the hash of its last line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Head {
     pub lines: usize,
     pub hash: [u8; 32],
@@ -131,12 +133,17 @@ pub struct Head {
 /// Somewhere outside the vault that keeps the newest [`Head`], out of reach of whoever holds the
 /// log. Without it, cutting the end off the log does not show.
 ///
-/// It must never go back to a shorter log. Keeping every head, not only the newest, also shows a
-/// log that was cut and then written on. It must answer promptly: the lever cannot fall while the
-/// vault waits.
+/// It must refuse a head shorter than the newest it has. Keeping every head, not only the newest,
+/// also shows a log that was cut and then written on. It must answer promptly: the lever cannot
+/// fall while the vault waits.
 pub trait Witness {
-    /// True only once the head is safely kept.
-    fn keep(&mut self, head: Head) -> bool;
+    /// `lines` are the lines not yet known to be kept, the last of them being line `head.lines`.
+    /// Write them beside the vault first, over any left from a try that failed, and only then keep
+    /// the head outside. The other way round, a crash in between would lose lines for good and the
+    /// vault could never be restored. True only once both are safe.
+    fn keep(&mut self, lines: &[Entry], head: Head) -> bool;
+    /// The newest head kept, or `None` if out of reach. With none kept yet, an empty [`Head`].
+    fn newest(&self) -> Option<Head>;
 }
 
 /// A secret value. It is wiped on drop and cannot be printed, copied or compared.
@@ -193,6 +200,9 @@ impl Scope for ReadOnly {
 impl Scope for ReadWrite {
     const ACCESS: Access = Access::ReadWrite;
 }
+
+/// Starts a log line that takes back the line before it.
+const UNDONE: &str = "refused, so the use or change above did not happen";
 
 /// The next handle: a UUIDv8 whose 122 free bits come from HMAC-SHA-256.
 fn handle(key: &[u8; 32], counter: u64) -> Uuid {
@@ -338,8 +348,8 @@ pub struct Vault<C: Clock, F: Feed, W: Witness> {
     handles: HashMap<Uuid, (u64, u64)>,
     issued: u64,
     log: Vec<Entry>,
-    /// Whether the newest line is known to be kept outside.
-    kept: bool,
+    /// How many lines are known to be kept outside.
+    sent: usize,
 }
 
 /// Names the exact place a ciphertext belongs, so it cannot be moved to another.
@@ -352,6 +362,73 @@ fn place(slot: &Slot, access: Access) -> Vec<u8> {
     out.push(slot.kind as u8);
     out.push(access as u8);
     out
+}
+
+/// What a save is sealed as, so nothing else sealed with the master key can pass for one.
+const SAVE: &[u8] = b"rgtv/save/v1";
+
+fn encode(store: &BTreeMap<(Slot, Access), Sealed>) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut put = |bytes: &[u8]| {
+        out.extend_from_slice(&(bytes.len() as u64).to_be_bytes());
+        out.extend_from_slice(bytes);
+    };
+    for ((slot, access), sealed) in store {
+        for part in [&slot.org, &slot.account, &slot.name] {
+            put(part.as_bytes());
+        }
+        put(&[slot.kind as u8, *access as u8]);
+        put(&sealed.nonce);
+        put(&sealed.ciphertext);
+    }
+    out
+}
+/// The other way. `None` if anything is out of place.
+fn decode(mut bytes: &[u8]) -> Option<BTreeMap<(Slot, Access), Sealed>> {
+    fn take<'a>(from: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let (length, rest) = from.split_first_chunk::<8>()?;
+        let length = usize::try_from(u64::from_be_bytes(*length)).ok()?;
+        let (part, rest) = rest.split_at_checked(length)?;
+        *from = rest;
+        Some(part)
+    }
+    let mut store = BTreeMap::new();
+    while !bytes.is_empty() {
+        let mut text = || String::from_utf8(take(&mut bytes)?.to_vec()).ok();
+        let (org, account, name) = (text()?, text()?, text()?);
+        let &[kind, access] = take(&mut bytes)? else {
+            return None;
+        };
+        let kind = [
+            Kind::Token,
+            Kind::ApiKey,
+            Kind::Password,
+            Kind::SshKey,
+            Kind::Certificate,
+            Kind::Other,
+        ]
+        .into_iter()
+        .find(|k| *k as u8 == kind)?;
+        let access = [Access::Read, Access::ReadWrite]
+            .into_iter()
+            .find(|a| *a as u8 == access)?;
+        let sealed = Sealed {
+            nonce: take(&mut bytes)?.try_into().ok()?,
+            ciphertext: take(&mut bytes)?.to_vec(),
+        };
+        let slot = Slot {
+            org,
+            account,
+            name,
+            kind,
+        };
+        store.insert((slot, access), sealed);
+    }
+    Some(store)
+}
+fn fingerprint(save: &[u8]) -> String {
+    let hash = Sha256::digest(save);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
@@ -386,7 +463,7 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
             handles: HashMap::new(),
             issued: 0,
             log: Vec::new(),
-            kept: true,
+            sent: 0,
         })
     }
 
@@ -396,7 +473,6 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
         let previous = head_of(&self.log).hash;
         let hash = chain(&previous, at, &event);
         self.log.push(Entry { at, event, hash });
-        self.kept = false;
     }
     fn note(&mut self, event: String) {
         self.note_here(event);
@@ -407,7 +483,7 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
     /// Keeping it takes time, so this looks at the clock again and gives the time now.
     fn note_first(&mut self, event: String) -> Result<Duration, Error> {
         self.note(event);
-        if !self.kept {
+        if self.sent < self.log.len() {
             return Err(self.undone("log not kept outside"));
         }
         self.tick().inspect_err(|_| {
@@ -415,17 +491,20 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
         })
     }
     fn undone(&mut self, why: &str) -> Error {
-        self.note(format!(
-            "refused, so the use or change above did not happen: {why}"
-        ));
+        self.note(format!("{UNDONE}: {why}"));
         Error::Refused
     }
     /// Send the head of the log outside, and wait for the answer. Call it after [`Vault::revoke`]
     /// and [`Vault::collapse`]: they do not wait, so until then their last line could be cut off
     /// without showing. True once every line is kept.
     pub fn keep_log(&mut self) -> bool {
-        self.kept = self.witness.keep(head_of(&self.log));
-        self.kept
+        let kept = self
+            .witness
+            .keep(&self.log[self.sent..], head_of(&self.log));
+        if kept {
+            self.sent = self.log.len();
+        }
+        kept
     }
     pub fn log(&self) -> &[Entry] {
         &self.log
@@ -526,6 +605,83 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
         self.note_first(format!("stored {slot:?} {access:?}"))?;
         self.store
             .insert((slot, access), Sealed { nonce, ciphertext });
+        Ok(())
+    }
+
+    /// Save every stored credential as one block of ciphertext. Names and sizes of accounts are
+    /// inside it too. The master key is not, and neither are leases or permissions.
+    ///
+    /// `write` must put the block in a new place beside the old one, and return true only once it is
+    /// safely there. Remove the old one after this returns `Ok`, and the new one if it does not.
+    pub fn save(&mut self, write: impl FnOnce(&[u8]) -> bool) -> Result<(), Error> {
+        self.tick()?;
+        let master = self.master.as_ref().ok_or(Error::Collapsed)?;
+        let mut nonce = [0u8; 24];
+        OsRng.fill_bytes(&mut nonce);
+        let payload = Payload {
+            msg: &encode(&self.store),
+            aad: SAVE,
+        };
+        let sealed = XChaCha20Poly1305::new((&**master).into())
+            .encrypt(&XNonce::from(nonce), payload)
+            .map_err(|_| Error::Refused)?;
+        let save = [&nonce[..], &sealed].concat();
+        if !write(&save) {
+            self.note("save refused: it could not be written".into());
+            return Err(Error::Refused);
+        }
+        self.note_first(format!("saved {}", fingerprint(&save)))?;
+        Ok(())
+    }
+    /// Fill a vault that was just opened from a save and the log that goes with it.
+    ///
+    /// The log must reach the newest head kept outside, and the save must be the last one it
+    /// names, so an older save or a cut log is refused. A log that ends in a collapse is refused
+    /// for good. Permissions are not saved, so a restore cannot bring back one that was revoked:
+    /// call [`Vault::allow`] again for each. If this fails, open a new vault before trying again.
+    pub fn restore(&mut self, save: &[u8], log: Vec<Entry>) -> Result<(), Error> {
+        self.tick()?;
+        if !self.log.is_empty() {
+            return Err(Error::Refused);
+        }
+        let newest = self.witness.newest().ok_or(Error::Refused)?;
+        if !audit_complete(&log, &newest) || log.iter().any(|e| e.event.starts_with("collapsed")) {
+            return Err(Error::Refused);
+        }
+        // Leave out each line that the next one takes back.
+        let next = log.iter().skip(1).map(Some).chain([None]);
+        let done: Vec<&str> = log
+            .iter()
+            .zip(next)
+            .filter(|(_, next)| !next.is_some_and(|n| n.event.starts_with(UNDONE)))
+            .map(|(e, _)| e.event.as_str())
+            .collect();
+        let last = done.iter().rposition(|e| e.starts_with("saved "));
+        let last = last.ok_or(Error::Refused)?;
+        if done[last] != format!("saved {}", fingerprint(save)) {
+            return Err(Error::Refused);
+        }
+        let missing = done[last..].iter().filter(|e| e.starts_with("stored "));
+        let missing = missing.count();
+        let master = self.master.as_ref().ok_or(Error::Collapsed)?;
+        let (nonce, sealed) = save.split_first_chunk::<24>().ok_or(Error::Refused)?;
+        let plain = XChaCha20Poly1305::new((&**master).into())
+            .decrypt(
+                &XNonce::from(*nonce),
+                Payload {
+                    msg: sealed,
+                    aad: SAVE,
+                },
+            )
+            .map_err(|_| Error::Refused)?;
+        let store = decode(&plain).ok_or(Error::Refused)?;
+        self.sent = newest.lines;
+        self.log = log;
+        self.note_first(format!(
+            "restored {} credentials, {missing} stored after the save are missing",
+            store.len()
+        ))?;
+        self.store = store;
         Ok(())
     }
 
@@ -670,8 +826,11 @@ mod tests {
 
     struct Still;
     impl Witness for Still {
-        fn keep(&mut self, _: Head) -> bool {
+        fn keep(&mut self, _: &[Entry], _: Head) -> bool {
             true
+        }
+        fn newest(&self) -> Option<Head> {
+            None
         }
     }
     impl Clock for Still {
