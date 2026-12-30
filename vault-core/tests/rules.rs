@@ -77,7 +77,13 @@ impl Feed for Sky {
 #[derive(Clone)]
 struct Outside {
     heads: Arc<Mutex<Vec<Head>>>,
+    /// The log as the caller writes it, beside the vault.
+    disk: Arc<Mutex<Vec<Entry>>>,
     up: Arc<AtomicBool>,
+    /// It can still be written to, but not read.
+    blind: Arc<AtomicBool>,
+    /// It keeps what it is given, but its answer is lost.
+    deaf: Arc<AtomicBool>,
     /// How many seconds each answer takes, on this clock.
     delay: Hand,
     clock: Hand,
@@ -86,7 +92,10 @@ impl Outside {
     fn new(clock: Hand) -> Self {
         Self {
             heads: Arc::default(),
+            disk: Arc::default(),
             up: Arc::new(AtomicBool::new(true)),
+            blind: Arc::default(),
+            deaf: Arc::default(),
             delay: Hand::default(),
             clock,
         }
@@ -99,16 +108,34 @@ impl Outside {
     }
 }
 impl Witness for Outside {
-    fn keep(&mut self, head: Head) -> bool {
+    fn keep(&mut self, lines: &[Entry], head: Head) -> bool {
         self.clock.forward(self.delay.now().as_secs());
-        let up = self.up.load(Ordering::SeqCst);
-        if up {
-            self.heads.lock().unwrap().push(head);
+        let mut disk = self.disk.lock().unwrap();
+        disk.truncate(head.lines - lines.len());
+        disk.extend_from_slice(lines);
+        assert_eq!(disk.len(), head.lines, "no line is missing");
+        let mut heads = self.heads.lock().unwrap();
+        let shorter = heads.last().is_some_and(|h| head.lines < h.lines);
+        let ok = self.up.load(Ordering::SeqCst) && !shorter;
+        if ok {
+            heads.push(head);
         }
-        up
+        ok && !self.deaf.load(Ordering::SeqCst)
+    }
+    fn newest(&self) -> Option<Head> {
+        let up = self.up.load(Ordering::SeqCst) && !self.blind.load(Ordering::SeqCst);
+        up.then(|| {
+            self.heads
+                .lock()
+                .unwrap()
+                .last()
+                .copied()
+                .unwrap_or_default()
+        })
     }
 }
 struct Bench {
+    master: [u8; 32],
     vault: Vault<Hand, Sky, Outside>,
     outside: Outside,
     clock: Hand,
@@ -139,8 +166,8 @@ fn bench() -> Bench {
         SigningKey::generate(),
         SigningKey::generate(),
     );
-    let mut master = Zeroizing::new([0u8; 32]);
-    OsRng.fill_bytes(&mut *master);
+    let key: [u8; 32] = random(32).try_into().unwrap();
+    let master = Zeroizing::new(key);
     let (day, sky, outside) = (
         Duration::from_secs(DAY),
         Sky::new(),
@@ -166,6 +193,7 @@ fn bench() -> Bench {
     vault.allow("a1", &slot, Access::Read);
     vault.allow("a1", &slot, Access::ReadWrite);
     Bench {
+        master: key,
         vault,
         outside,
         clock,
@@ -279,7 +307,7 @@ fn a_lease_dies_at_three_minutes_even_if_a_longer_life_is_asked_for() {
         hour * 24,
         b.clock.clone(),
         b.sky.read_from(b.sky.clone()),
-        b.outside.clone(),
+        Outside::new(b.clock.clone()),
     );
     b.vault = v.unwrap();
     b.vault
@@ -765,5 +793,324 @@ fn other_beacon() -> Sky {
     Sky {
         key: Arc::new(SecretKey::key_gen(&[9; 32], &[]).unwrap()),
         ..Sky::new()
+    }
+}
+impl Bench {
+    /// Save, and give back what was written.
+    fn save(&mut self) -> Vec<u8> {
+        let mut disk = Vec::new();
+        self.vault
+            .save(|bytes| {
+                disk = bytes.to_vec();
+                true
+            })
+            .unwrap();
+        disk
+    }
+    fn log_on_disk(&self) -> Vec<Entry> {
+        self.outside.disk.lock().unwrap().clone()
+    }
+    /// The machine starts again: a new vault, the owner's key, and what the disk holds.
+    fn restart(&mut self, save: &[u8], log: Vec<Entry>) -> Result<(), Error> {
+        self.restart_with(self.master, save, log)
+    }
+    fn restart_with(&mut self, key: [u8; 32], save: &[u8], log: Vec<Entry>) -> Result<(), Error> {
+        let mut vault = Vault::open(
+            Zeroizing::new(key),
+            *self.owner.verifying_key(),
+            MAX_TTL,
+            Duration::from_secs(DAY),
+            self.clock.clone(),
+            self.sky.read_from(self.sky.clone()),
+            self.outside.clone(),
+        )?;
+        let out = vault.restore(save, log);
+        self.vault = vault;
+        out
+    }
+    /// Whether the vault in use gives out the credential it was made with.
+    fn still_works(&mut self) -> bool {
+        self.vault.allow("a1", &self.slot, Access::Read);
+        let (mut l, ro) = (self.lease::<ReadOnly>(), self.ro.clone());
+        let p = l.present_read(&self.machine, b"get");
+        self.matches(&p, &ro) == Ok(true)
+    }
+}
+#[test]
+fn a_restored_vault_has_the_credentials_but_no_permission_and_no_lease() {
+    let mut b = bench();
+    let mut old = b.lease::<ReadOnly>();
+    let save = b.save();
+    // Revoked after the save, so the save cannot know.
+    b.vault.revoke("a1");
+    let log = b.log_on_disk();
+    assert_eq!(b.restart(&save, log), Ok(()));
+    let p = old.present_read(&b.machine, b"get");
+    assert_eq!(b.matches(&p, b""), Err(Error::Refused), "an old lease");
+    let m = *b.machine.verifying_key();
+    let again = b.vault.issue::<ReadOnly>("a1", &b.slot, m);
+    assert!(again.is_err(), "the revoked agent is still out");
+    assert!(b.still_works(), "until the owner allows it again");
+    b.vault.allow("a1", &b.slot, Access::ReadWrite);
+    let (mut w, rw) = (b.lease::<ReadWrite>(), b.rw.clone());
+    let p = w.present_write(&b.machine, b"push");
+    assert_eq!(b.matches(&p, &rw), Ok(true));
+    // It is one log, before and after.
+    assert!(audit_complete(b.vault.log(), &b.outside.last()));
+    assert!(audit_intact(&b.log_on_disk()));
+}
+#[test]
+fn a_save_shows_nothing_of_what_is_in_it() {
+    let mut b = bench();
+    let s = slot("a-very-secret-org", "a-very-secret-account");
+    b.vault
+        .put(s, Access::Read, Secret::new(b"hunter2-hunter2".to_vec()))
+        .unwrap();
+    let (one, two) = (b.save(), b.save());
+    assert_ne!(one, two, "the same store never looks the same twice");
+    let (ro, rw) = (b.ro.clone(), b.rw.clone());
+    let hidden: [&[u8]; 7] = [
+        b"a-very-secret",
+        b"account",
+        b"forge",
+        b"hunter2",
+        &b.master,
+        &ro,
+        &rw,
+    ];
+    for part in hidden {
+        assert!(!one.windows(part.len()).any(|w| w == part));
+    }
+}
+#[test]
+fn an_altered_save_or_the_wrong_key_is_refused() {
+    let mut b = bench();
+    let save = b.save();
+    let log = b.log_on_disk();
+    for at in [0, 23, 24, save.len() / 2, save.len() - 1] {
+        let mut bad = save.clone();
+        bad[at] ^= 1;
+        assert_eq!(b.restart(&bad, log.clone()), Err(Error::Refused));
+    }
+    for cut in [&save[..0], &save[..10], &save[..save.len() - 1]] {
+        assert_eq!(b.restart(cut, log.clone()), Err(Error::Refused));
+    }
+    let wrong = b.restart_with([1; 32], &save, log.clone());
+    assert_eq!(wrong, Err(Error::Refused));
+    assert_eq!(b.restart(&save, log), Ok(()), "the real one still opens");
+}
+/// Someone keeps last week's save, with a credential that has been replaced since.
+#[test]
+fn an_older_save_is_refused_even_with_the_log_cut_to_fit() {
+    let mut b = bench();
+    let old = b.save();
+    let old_log = b.log_on_disk();
+    b.ro = random(40);
+    let new = Secret::new(b.ro.clone());
+    b.vault.put(b.slot.clone(), Access::Read, new).unwrap();
+    let save = b.save();
+    let log = b.log_on_disk();
+    assert_eq!(b.restart(&old, log.clone()), Err(Error::Refused));
+    assert_eq!(b.restart(&old, old_log), Err(Error::Refused), "cut log");
+    let mut edited = log.clone();
+    edited.retain(|e| !e.event.starts_with("saved") || e.hash == old_line(&log).hash);
+    assert_eq!(b.restart(&old, edited), Err(Error::Refused), "edited log");
+    assert_eq!(b.restart(&save, log), Ok(()));
+    assert!(b.still_works());
+}
+fn old_line(log: &[Entry]) -> &Entry {
+    log.iter().find(|e| e.event.starts_with("saved")).unwrap()
+}
+/// The power goes at the worst moments. One of the two saves on the disk must always open.
+#[test]
+fn a_crash_during_a_save_never_locks_the_owner_out() {
+    // After the new block is written, before the log names it.
+    let mut b = bench();
+    let old = b.save();
+    let (log, heads) = (b.log_on_disk(), b.outside.heads.lock().unwrap().clone());
+    let new = b.save();
+    *b.outside.heads.lock().unwrap() = heads.clone();
+    assert_eq!(b.restart(&new, log.clone()), Err(Error::Refused));
+    assert_eq!(b.restart(&old, log), Ok(()));
+    assert!(b.still_works());
+    // After the line is on the disk, before the head is outside. Nothing proves the line,
+    // so the older block is the one that opens.
+    let mut b = bench();
+    let old = b.save();
+    let heads = b.outside.heads.lock().unwrap().clone();
+    let new = b.save();
+    let log = b.log_on_disk();
+    *b.outside.heads.lock().unwrap() = heads;
+    assert_eq!(b.restart(&new, log.clone()), Err(Error::Refused));
+    assert_eq!(b.restart(&old, log), Ok(()));
+    assert!(b.still_works());
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Trouble {
+    DiskFull,
+    OutsideGone,
+    /// It comes back later, and the log is sent again.
+    OutsideGoneForAWhile,
+    /// It keeps the head, but its answer never arrives.
+    AnswerLost,
+}
+/// The caller keeps both blocks after an error. Whatever went wrong, exactly one of them opens.
+#[test]
+fn after_a_failed_save_one_of_the_two_blocks_always_opens() {
+    use Trouble::*;
+    for (trouble, new_opens) in [
+        (DiskFull, false),
+        (OutsideGone, false),
+        (OutsideGoneForAWhile, true),
+        (AnswerLost, true),
+    ] {
+        let mut b = bench();
+        let old = b.save();
+        let mut new = Vec::new();
+        b.outside
+            .cut(!matches!(trouble, OutsideGone | OutsideGoneForAWhile));
+        b.outside
+            .deaf
+            .store(trouble == AnswerLost, Ordering::SeqCst);
+        let failed = b.vault.save(|bytes| {
+            new = bytes.to_vec();
+            trouble != DiskFull
+        });
+        assert_eq!(failed, Err(Error::Refused));
+        b.outside.cut(true);
+        b.outside.deaf.store(false, Ordering::SeqCst);
+        if trouble == OutsideGoneForAWhile {
+            assert!(b.vault.keep_log());
+        }
+        let log = b.log_on_disk();
+        let opened = [&old, &new].map(|save| {
+            let heads = b.outside.heads.lock().unwrap().clone();
+            let out = b.restart(save, log.clone()).is_ok() && b.still_works();
+            *b.outside.heads.lock().unwrap() = heads;
+            out
+        });
+        assert_eq!(opened, [!new_opens, new_opens], "{trouble:?}");
+    }
+}
+#[test]
+fn a_collapsed_vault_cannot_be_restored() {
+    let mut b = bench();
+    let save = b.save();
+    let before = b.log_on_disk();
+    b.vault.collapse("test");
+    assert_eq!(b.vault.save(|_| true), Err(Error::Collapsed));
+    assert!(b.vault.keep_log());
+    let log = b.log_on_disk();
+    assert_eq!(b.restart(&save, log), Err(Error::Refused));
+    let hidden = b.restart(&save, before);
+    assert_eq!(hidden, Err(Error::Refused), "with the collapse cut off");
+}
+#[test]
+fn a_restore_needs_the_beacon_the_outside_copy_and_an_empty_vault() {
+    let mut b = bench();
+    let save = b.save();
+    let log = b.log_on_disk();
+    let twice = b.vault.restore(&save, log.clone());
+    assert_eq!(twice, Err(Error::Refused), "over a vault in use");
+    b.outside.cut(false);
+    assert_eq!(b.restart(&save, log.clone()), Err(Error::Refused));
+    b.outside.cut(true);
+    b.outside.blind.store(true, Ordering::SeqCst);
+    let unread = b.restart(&save, log.clone());
+    assert_eq!(
+        unread,
+        Err(Error::Refused),
+        "the newest head cannot be read"
+    );
+    b.outside.blind.store(false, Ordering::SeqCst);
+    b.sky.cut(false);
+    assert_eq!(b.restart(&save, log.clone()), Err(Error::Refused));
+    b.sky.cut(true);
+    assert_eq!(b.restart(&save, Vec::new()), Err(Error::Refused), "no log");
+    assert_eq!(b.restart(&save, log), Ok(()));
+}
+#[test]
+fn a_restore_says_how_many_credentials_the_save_does_not_have() {
+    let mut b = bench();
+    let save = b.save();
+    for n in ["one", "two"] {
+        let s = slot("org", n);
+        b.vault.put(s, Access::Read, Secret::new(vec![1])).unwrap();
+    }
+    let log = b.log_on_disk();
+    assert_eq!(b.restart(&save, log), Ok(()));
+    let said = "restored 2 credentials; 2 stored since the save may be missing; 0 unproven log lines left out";
+    assert_eq!(b.last_event(), said);
+}
+#[test]
+fn odd_names_and_every_kind_survive_a_restart() {
+    use Kind::*;
+    let mut b = bench();
+    let names = [
+        "",
+        " ",
+        "\0",
+        "a\nsaved 00",
+        "é漢🙂",
+        "x".repeat(9000).as_str(),
+    ]
+    .map(String::from);
+    let kinds = [Token, ApiKey, Password, SshKey, Certificate, Other];
+    let slots: Vec<Slot> = names
+        .into_iter()
+        .zip(kinds)
+        .map(|(n, kind)| Slot {
+            org: n.clone(),
+            account: "a".into(),
+            name: n,
+            kind,
+        })
+        .collect();
+    for (i, s) in slots.iter().enumerate() {
+        let secret = Secret::new(vec![i as u8; i]);
+        b.vault.put(s.clone(), Access::Read, secret).unwrap();
+    }
+    let save = b.save();
+    let log = b.log_on_disk();
+    assert_eq!(b.restart(&save, log), Ok(()));
+    for (i, s) in slots.iter().enumerate() {
+        b.vault.allow("a1", s, Access::Read);
+        let m = *b.machine.verifying_key();
+        let mut l = b.vault.issue::<ReadOnly>("a1", s, m).unwrap();
+        let p = l.present_read(&b.machine, b"");
+        assert_eq!(b.matches(&p, &vec![i as u8; i]), Ok(true), "{s:?}");
+    }
+}
+/// The chain has no key, so anybody can add lines that fit. Lines past the newest head kept outside
+/// must not choose the save.
+#[test]
+fn a_forged_end_of_the_log_cannot_bring_back_an_older_save() {
+    let mut b = bench();
+    let old = b.save();
+    let old_name = old_line(&b.log_on_disk()).event.clone();
+    b.vault.revoke("a1");
+    let new = b.save();
+    let log = b.log_on_disk();
+    let takes_back = "refused, so the use or change above did not happen: made up";
+    for lines in [vec![old_name.as_str()], vec![takes_back]] {
+        let mut forged = log.clone();
+        for event in lines {
+            let mut h = Sha256::new();
+            h.update(forged.last().unwrap().hash);
+            h.update(Duration::ZERO.as_nanos().to_be_bytes());
+            h.update(event.as_bytes());
+            forged.push(Entry {
+                at: Duration::ZERO,
+                event: event.into(),
+                hash: h.finalize().into(),
+            });
+        }
+        assert!(audit_complete(&forged, &b.outside.last()), "it fits");
+        assert_eq!(b.restart(&old, forged.clone()), Err(Error::Refused));
+        let heads = b.outside.heads.lock().unwrap().clone();
+        assert_eq!(b.restart(&new, forged), Ok(()));
+        let made_up = |e: &Entry| e.event.contains("made up");
+        assert!(!b.vault.log().iter().any(made_up), "nor does it stay");
+        *b.outside.heads.lock().unwrap() = heads;
     }
 }

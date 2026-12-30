@@ -73,6 +73,11 @@ What this changes here:
   used, no lease is issued and nothing is stored. Revoking and collapsing never wait for it. Their
   line is sent afterwards, when the caller asks. Still to build: the real place outside, which the
   vault's machine must not be able to rewrite.
+* The store can be saved and restored as ciphertext only. The master key is never in the save.
+  *Built and tested* with a made-up disk. Only the newest save opens: the log names it, and the head
+  kept outside proves the log. Permissions are not saved, so no restore brings back a revoked one,
+  and the owner allows each agent again. A collapsed vault cannot be restored this way. Still to
+  build: writing it to a real disk, and the tape copy, which is the only way back from a collapse.
 * A vault restored from a snapshot must see a fresh beacon before it opens. Partly built: with no
   beacon it does not open. It cannot yet tell that a feed was already behind when it opened.
 * To research: verifiable delay functions, which prove that time has passed because the sums can
