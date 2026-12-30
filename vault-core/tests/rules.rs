@@ -955,6 +955,35 @@ fn a_crash_during_a_save_never_locks_the_owner_out() {
     assert_eq!(b.restart(&new, log), Ok(()));
     assert!(b.still_works());
 }
+/// The outside copy goes away in the middle of a save and never comes back before the restart. The
+/// log on the disk may or may not hold the line that takes the save back. The caller kept both.
+#[test]
+fn after_a_failed_save_one_of_the_two_blocks_always_opens() {
+    for taken_back in [true, false] {
+        let mut b = bench();
+        let old = b.save();
+        let mut new = Vec::new();
+        b.outside.cut(false);
+        let failed = b.vault.save(|bytes| {
+            new = bytes.to_vec();
+            true
+        });
+        assert_eq!(failed, Err(Error::Refused));
+        let mut log = b.log_on_disk();
+        assert!(log.last().unwrap().event.contains("did not happen"));
+        if !taken_back {
+            log.pop();
+        }
+        b.outside.cut(true);
+        let opened = [&old, &new].map(|save| {
+            let heads = b.outside.heads.lock().unwrap().clone();
+            let out = b.restart(save, log.clone()).is_ok() && b.still_works();
+            *b.outside.heads.lock().unwrap() = heads;
+            out
+        });
+        assert_eq!(opened, [taken_back, !taken_back]);
+    }
+}
 #[test]
 fn a_collapsed_vault_cannot_be_restored() {
     let mut b = bench();

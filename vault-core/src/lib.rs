@@ -611,8 +611,10 @@ impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
     /// Save every stored credential as one block of ciphertext. Names and sizes of accounts are
     /// inside it too. The master key is not, and neither are leases or permissions.
     ///
-    /// `write` must put the block in a new place beside the old one, and return true only once it is
-    /// safely there. Remove the old one after this returns `Ok`, and the new one if it does not.
+    /// `write` must put the block in a new place beside the older ones, and return true only once it
+    /// is safely there. After `Ok`, remove the older ones. After an error, remove nothing: the log
+    /// may already name the new block, and there may be no way to take that back until the outside
+    /// copy answers again. [`Vault::restore`] takes whichever block the log names.
     pub fn save(&mut self, write: impl FnOnce(&[u8]) -> bool) -> Result<(), Error> {
         self.tick()?;
         let master = self.master.as_ref().ok_or(Error::Collapsed)?;
