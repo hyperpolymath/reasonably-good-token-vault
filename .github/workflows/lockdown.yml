@@ -211,6 +211,26 @@ jobs:
           echo "  4. Keep security measures intact"
 
   # ==========================================================================
+  # Vault Core Tests
+  # ==========================================================================
+  # Crate bumps once left these tests not compiling, and nothing showed.
+  vault-core-tests:
+    name: Vault Core Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run the tests
+        run: cargo test --locked --manifest-path vault-core/Cargo.toml
+
+  # ==========================================================================
   # Validate Mustfile Compliance
   # ==========================================================================
   mustfile-compliance:
