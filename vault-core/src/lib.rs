@@ -7,7 +7,7 @@
 //! * Each use is signed by the machine's own P-256 key, so a copied lease is no use elsewhere.
 //! * Read-only and read-write are different stored credentials and different types.
 //! * If the owner stops signing heartbeats, the vault wipes its keys and stays shut.
-//! * A heartbeat covers a public random [`Beacon`] value, so it cannot be signed in advance.
+//! * A heartbeat covers a public random value from [`Drand`], so it cannot be signed in advance.
 //! * The last log hash is kept outside by a [`Witness`]. Until it is, no secret is used.
 //!
 //! A read-only lease cannot ask to write. This does not compile:
@@ -24,6 +24,8 @@
 //! ```
 #![forbid(unsafe_code)]
 
+use blst::min_sig::{PublicKey, Signature as BeaconSignature};
+use blst::BLST_ERROR;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hmac::{Hmac, Mac};
@@ -51,25 +53,73 @@ pub trait Clock {
     fn now(&self) -> Duration;
 }
 
-/// One published value of a public random beacon.
+/// One published value of a public random beacon. The value is drand's "randomness".
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pulse {
     pub round: u64,
     pub value: [u8; 32],
 }
-/// A public random beacon, such as drand. Nobody can know a value before it is published.
+/// Wherever beacon signatures come from. The vault trusts nothing here: [`Drand`] checks each one.
 ///
-/// The vault trusts what this returns, so an implementation must check the beacon's own
-/// signature on every value first. When it cannot, or cannot reach the beacon, it returns `None`.
-/// It must never make a value up. It must also answer at once, from values already fetched: the
-/// lever cannot fall while the vault waits.
-pub trait Beacon {
-    /// The fixed time between one round and the next.
-    fn period(&self) -> Duration;
-    /// The newest round published.
-    fn latest(&self) -> Option<Pulse>;
-    /// The value of one round, or `None` if it is not published yet or cannot be fetched.
-    fn value(&self, round: u64) -> Option<[u8; 32]>;
+/// It must answer at once, from signatures already fetched: the lever cannot fall while the vault
+/// waits. `None` means not published yet, or out of reach.
+pub trait Feed {
+    /// The newest round, and its signature.
+    fn latest(&self) -> Option<(u64, [u8; 48])>;
+    /// The signature of one round.
+    fn signature(&self, round: u64) -> Option<[u8; 48]>;
+}
+
+/// The public key of drand's "quicknet" beacon, chain hash
+/// 52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971.
+const QUICKNET: [u8; 96] = [
+    0x83, 0xcf, 0x0f, 0x28, 0x96, 0xad, 0xee, 0x7e, 0xb8, 0xb5, 0xf0, 0x1f, 0xca, 0xd3, 0x91, 0x22,
+    0x12, 0xc4, 0x37, 0xe0, 0x07, 0x3e, 0x91, 0x1f, 0xb9, 0x00, 0x22, 0xd3, 0xe7, 0x60, 0x18, 0x3c,
+    0x8c, 0x4b, 0x45, 0x0b, 0x6a, 0x0a, 0x6c, 0x3a, 0xc6, 0xa5, 0x77, 0x6a, 0x2d, 0x10, 0x64, 0x51,
+    0x0d, 0x1f, 0xec, 0x75, 0x8c, 0x92, 0x1c, 0xc2, 0x2b, 0x0e, 0x17, 0xe6, 0x3a, 0xaf, 0x4b, 0xcb,
+    0x5e, 0xd6, 0x63, 0x04, 0xde, 0x9c, 0xf8, 0x09, 0xbd, 0x27, 0x4c, 0xa7, 0x3b, 0xab, 0x4a, 0xf5,
+    0xa6, 0xe9, 0xc7, 0x6a, 0x4b, 0xc0, 0x9e, 0x76, 0xea, 0xe8, 0x99, 0x1e, 0xf5, 0xec, 0xe4, 0x5a,
+];
+/// The scheme "bls-unchained-g1-rfc9380", which quicknet uses.
+const BEACON_DST: &[u8] = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_";
+
+/// A drand beacon: its public key, its pace, and a feed. Nobody can know a value before it is
+/// published, and nobody but the beacon can make one that passes.
+pub struct Drand<F: Feed> {
+    key: PublicKey,
+    period: Duration,
+    feed: F,
+}
+impl<F: Feed> Drand<F> {
+    /// The public beacon: one round every three seconds.
+    pub fn quicknet(feed: F) -> Result<Self, Error> {
+        Self::new(&QUICKNET, Duration::from_secs(3), feed)
+    }
+    /// Another beacon of the same scheme. A key that is not a sound one is refused.
+    pub fn new(key: &[u8; 96], period: Duration, feed: F) -> Result<Self, Error> {
+        let key = PublicKey::key_validate(key).map_err(|_| Error::Refused)?;
+        Ok(Self { key, period, feed })
+    }
+    /// The newest round, if the feed has it and its signature is good.
+    pub fn latest(&self) -> Option<Pulse> {
+        let (round, signature) = self.feed.latest()?;
+        self.check(round, &signature)
+    }
+    /// One round, if the feed has it and its signature is good.
+    pub fn pulse(&self, round: u64) -> Option<Pulse> {
+        self.check(round, &self.feed.signature(round)?)
+    }
+    fn check(&self, round: u64, signature: &[u8; 48]) -> Option<Pulse> {
+        let parsed = BeaconSignature::from_bytes(signature).ok()?;
+        let message = Sha256::digest(round.to_be_bytes());
+        // The first `true` checks that the signature is in the right group. The key was checked
+        // when it was given.
+        let result = parsed.verify(true, &message, BEACON_DST, &[], &self.key, false);
+        (result == BLST_ERROR::BLST_SUCCESS).then(|| Pulse {
+            round,
+            value: Sha256::digest(signature).into(),
+        })
+    }
 }
 
 /// How long the audit log is, and the hash of its last line.
@@ -270,9 +320,9 @@ struct Live {
     expires: Duration,
 }
 
-pub struct Vault<C: Clock, B: Beacon, W: Witness> {
+pub struct Vault<C: Clock, F: Feed, W: Witness> {
     clock: C,
-    beacon: B,
+    beacon: Drand<F>,
     witness: W,
     owner: VerifyingKey,
     ttl: Duration,
@@ -304,7 +354,7 @@ fn place(slot: &Slot, access: Access) -> Vec<u8> {
     out
 }
 
-impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
+impl<C: Clock, F: Feed, W: Witness> Vault<C, F, W> {
     /// `master` should come from the owner's hardware key. `lever` is the longest silence allowed.
     /// A vault that cannot see the beacon does not open. Only rounds after this one can hold the
     /// lever, so nothing signed before the vault opened counts. A feed that is already behind at
@@ -315,7 +365,7 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
         ttl: Duration,
         lever: Duration,
         clock: C,
-        beacon: B,
+        beacon: Drand<F>,
         witness: W,
     ) -> Result<Self, Error> {
         let round = beacon.latest().ok_or(Error::Refused)?.round;
@@ -417,7 +467,7 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
     fn published(&self, round: u64) -> Duration {
         u32::try_from(round.saturating_sub(self.last_beat.0))
             .ok()
-            .and_then(|rounds| self.beacon.period().checked_mul(rounds))
+            .and_then(|rounds| self.beacon.period.checked_mul(rounds))
             .map_or(Duration::MAX, |after| self.reckoned.saturating_add(after))
     }
     /// How far the vault's clock may have run ahead of the beacon's since the last heartbeat. That
@@ -433,12 +483,12 @@ impl<C: Clock, B: Beacon, W: Witness> Vault<C, B, W> {
         if now > self.published(round).saturating_add(allowed) {
             return Err("stale round");
         }
-        let value = self
+        let pulse = self
             .beacon
-            .value(round)
-            .ok_or("beacon unreachable, or round not published")?;
+            .pulse(round)
+            .ok_or("no good beacon signature: unreachable, not published or forged")?;
         self.owner
-            .verify(&heartbeat_bytes(&Pulse { round, value }), signature)
+            .verify(&heartbeat_bytes(&pulse), signature)
             .map_err(|_| "wrong key or wrong beacon value")
     }
     /// Only the owner's key can hold the lever, and only with a beacon value that is new to the
@@ -630,18 +680,64 @@ mod tests {
         }
     }
 
-    impl Beacon for Still {
-        fn period(&self) -> Duration {
-            Duration::from_secs(3)
+    impl Feed for Still {
+        fn latest(&self) -> Option<(u64, [u8; 48])> {
+            Some((1000, ROUND_1000))
         }
-        fn latest(&self) -> Option<Pulse> {
-            Some(Pulse {
-                round: 1,
-                value: [0; 32],
-            })
+        fn signature(&self, _: u64) -> Option<[u8; 48]> {
+            Some(ROUND_1000)
         }
-        fn value(&self, _: u64) -> Option<[u8; 32]> {
-            None
+    }
+    /// Published by drand quicknet, and the same from api.drand.sh and drand.cloudflare.com.
+    const ROUND_1000: [u8; 48] = [
+        0xb4, 0x46, 0x79, 0xb9, 0xa5, 0x9a, 0xf2, 0xec, 0x87, 0x6b, 0x1a, 0x6b, 0x1a, 0xd5, 0x2e,
+        0xa9, 0xb1, 0x61, 0x5f, 0xc3, 0x98, 0x2b, 0x19, 0x57, 0x63, 0x50, 0xf9, 0x34, 0x47, 0xcb,
+        0x11, 0x25, 0xe3, 0x42, 0xb7, 0x3a, 0x8d, 0xd2, 0xba, 0xcb, 0xe4, 0x7e, 0x4b, 0x6b, 0x63,
+        0xed, 0x5e, 0x39,
+    ];
+    const RANDOMNESS_1000: [u8; 32] = [
+        0xfe, 0x29, 0x0b, 0xec, 0xa1, 0x08, 0x72, 0xef, 0x2f, 0xb1, 0x64, 0xd2, 0xaa, 0x44, 0x42,
+        0xde, 0x45, 0x66, 0x18, 0x3e, 0xc5, 0x1c, 0x56, 0xff, 0x3c, 0xd6, 0x03, 0xd9, 0x30, 0xe5,
+        0x4f, 0xdd,
+    ];
+
+    /// The same signature with a point of order 3 added. It fits the key and the round, but gives a
+    /// different value, so it must fail the group check.
+    const TWISTED_1000: [u8; 48] = [
+        0xab, 0xba, 0xa2, 0xcd, 0x35, 0x6c, 0x8b, 0x54, 0x33, 0x08, 0xab, 0xe2, 0xc0, 0x7d, 0x92,
+        0xfa, 0xcb, 0x09, 0x22, 0x94, 0xf8, 0x41, 0xb0, 0xc2, 0x95, 0x78, 0x6b, 0x63, 0x51, 0x67,
+        0xab, 0xa1, 0x48, 0xd4, 0xe2, 0xe8, 0x6f, 0xed, 0xf3, 0xcf, 0x2c, 0x04, 0xc4, 0x3b, 0x68,
+        0xa5, 0xaa, 0xee,
+    ];
+
+    /// A real published round passes the real key and gives drand's own "randomness".
+    #[test]
+    fn a_real_quicknet_round_passes_and_nothing_else_does() {
+        let real = Drand::quicknet(Still).unwrap();
+        let value = RANDOMNESS_1000;
+        assert_eq!(real.latest(), Some(Pulse { round: 1000, value }));
+        assert_eq!(real.pulse(1000), real.latest());
+        assert_eq!(real.pulse(1001), None, "the same signature, another round");
+        for bit in 0..48 * 8 {
+            let mut bad = ROUND_1000;
+            bad[bit / 8] ^= 1 << (bit % 8);
+            assert_eq!(real.check(1000, &bad), None, "bit {bit} changed");
+        }
+        assert_eq!(real.check(1000, &TWISTED_1000), None, "wrong group");
+        let mut infinity = [0; 48];
+        infinity[0] = 0xc0;
+        assert_eq!(real.check(1000, &infinity), None);
+        assert_eq!(real.check(1000, &[0; 48]), None);
+    }
+    #[test]
+    fn an_unsound_beacon_key_is_refused() {
+        let mut infinity = [0; 96];
+        infinity[0] = 0xc0;
+        let mut altered = QUICKNET;
+        altered[95] ^= 1;
+        for key in [infinity, altered, [0; 96]] {
+            let beacon = Drand::new(&key, Duration::from_secs(3), Still);
+            assert_eq!(beacon.err(), Some(Error::Refused));
         }
     }
 
@@ -651,8 +747,16 @@ mod tests {
         let (owner, machine) = (SigningKey::generate(), SigningKey::generate());
         let hour = Duration::from_secs(3600);
         let key = Zeroizing::new([3u8; 32]);
-        let mut v =
-            Vault::open(key, *owner.verifying_key(), hour, hour, Still, Still, Still).unwrap();
+        let mut v = Vault::open(
+            key,
+            *owner.verifying_key(),
+            hour,
+            hour,
+            Still,
+            Drand::quicknet(Still).unwrap(),
+            Still,
+        )
+        .unwrap();
         let slot = |a: &str| Slot {
             org: "o".into(),
             account: a.into(),

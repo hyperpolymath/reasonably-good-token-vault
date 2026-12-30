@@ -63,8 +63,11 @@ What this changes here:
   an unreachable beacon are all refused. Refused means the lever keeps falling, not that it falls
   at once. The vault also reckons by its own clock when each round came out, so a frozen or slowed
   feed does not help.
-* Still to build for that: the part that fetches a real beacon and checks the beacon's own
-  signature on each value. Until then the vault believes whatever feed it is given.
+* The vault checks the beacon's own signature on every value, with drand's public "quicknet" key
+  built in. So a feed can hold values back, but cannot make one up. *Built and tested* against a real
+  published round. Still to build: the part that fetches the signatures. It need not be trusted.
+* Jonathan settled on 30 December 2026: drand, checked inside the vault, and five minutes as the
+  age limit for a beacon value.
 * The length and last hash of the audit log are kept outside, so cutting the end off shows.
   *Built and tested* with a made-up outside copy. If a line cannot be kept outside, no secret is
   used, no lease is issued and nothing is stored. Revoking and collapsing never wait for it. Their

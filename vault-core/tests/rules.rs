@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 //! One test for each rule, each with an attempt to break it.
+use blst::min_sig::SecretKey;
 use p256::ecdsa::{signature::Signer, Signature, SigningKey, VerifyingKey};
 use p256::elliptic_curve::Generate;
 use rand_core::{OsRng, RngCore};
@@ -23,12 +24,13 @@ impl Hand {
         self.0.fetch_add(s, Ordering::SeqCst);
     }
 }
-/// A made-up beacon with its own clock, so a test can freeze it, slow it or cut it off.
+/// A made-up beacon with its own clock, so a test can freeze it, slow it or cut it off. It signs
+/// with a made-up key, in the way drand does.
 #[derive(Clone)]
 struct Sky {
     time: Hand,
     up: Arc<AtomicBool>,
-    seed: u64,
+    key: Arc<SecretKey>,
 }
 const PERIOD: u64 = 3;
 impl Sky {
@@ -36,36 +38,39 @@ impl Sky {
         Self {
             time: Hand::default(),
             up: Arc::new(AtomicBool::new(true)),
-            seed: OsRng.next_u64(),
+            key: Arc::new(SecretKey::key_gen(&random(32), &[]).unwrap()),
         }
     }
     fn round(&self) -> u64 {
         1000 + self.time.0.load(Ordering::SeqCst) / PERIOD
     }
-    /// What the beacon will say. Only a test can ask before the round is out.
+    /// What the beacon will publish. Only a test can ask before the round is out.
+    fn sign(&self, round: u64) -> [u8; 48] {
+        let dst = b"BLS_SIG_BLS12381G1_XMD:SHA-256_SSWU_RO_NUL_";
+        let message = Sha256::digest(round.to_be_bytes());
+        self.key.sign(&message, dst, &[]).to_bytes()
+    }
     fn pulse(&self, round: u64) -> Pulse {
-        let mut h = Sha256::new();
-        h.update(self.seed.to_be_bytes());
-        h.update(round.to_be_bytes());
-        let value = h.finalize().into();
+        let value = Sha256::digest(self.sign(round)).into();
         Pulse { round, value }
     }
     fn cut(&self, up: bool) {
         self.up.store(up, Ordering::SeqCst);
     }
+    /// This beacon's own key, with any feed at all.
+    fn read_from<F: Feed>(&self, feed: F) -> Drand<F> {
+        let key = self.key.sk_to_pk().to_bytes();
+        Drand::new(&key, Duration::from_secs(PERIOD), feed).unwrap()
+    }
 }
-impl Beacon for Sky {
-    fn period(&self) -> Duration {
-        Duration::from_secs(PERIOD)
+impl Feed for Sky {
+    fn latest(&self) -> Option<(u64, [u8; 48])> {
+        let round = self.round();
+        Some((round, self.signature(round)?))
     }
-    fn latest(&self) -> Option<Pulse> {
-        self.up
-            .load(Ordering::SeqCst)
-            .then(|| self.pulse(self.round()))
-    }
-    fn value(&self, round: u64) -> Option<[u8; 32]> {
+    fn signature(&self, round: u64) -> Option<[u8; 48]> {
         let out = self.up.load(Ordering::SeqCst) && round <= self.round();
-        out.then(|| self.pulse(round).value)
+        out.then(|| self.sign(round))
     }
 }
 /// A made-up outside copy that keeps every head it is given.
@@ -147,7 +152,7 @@ fn bench() -> Bench {
         MAX_TTL,
         day,
         clock.clone(),
-        sky.clone(),
+        sky.read_from(sky.clone()),
         outside.clone(),
     )
     .unwrap();
@@ -273,7 +278,7 @@ fn a_lease_dies_at_three_minutes_even_if_a_longer_life_is_asked_for() {
         hour,
         hour * 24,
         b.clock.clone(),
-        b.sky.clone(),
+        b.sky.read_from(b.sky.clone()),
         b.outside.clone(),
     );
     b.vault = v.unwrap();
@@ -344,7 +349,7 @@ fn a_heartbeat_signed_early_is_refused() {
     };
     let reused = Pulse {
         round: tomorrow,
-        value: b.sky.latest().unwrap().value,
+        value: b.sky.pulse(b.sky.round()).value,
     };
     let early = [guess, reused].map(|p| b.owner.sign(&heartbeat_bytes(&p)));
     let no_value = b.owner.sign(&tomorrow.to_be_bytes());
@@ -452,7 +457,7 @@ fn a_vault_does_not_open_without_the_beacon() {
         MAX_TTL,
         day,
         b.clock.clone(),
-        b.sky.clone(),
+        b.sky.read_from(b.sky.clone()),
         b.outside.clone(),
     );
     assert_eq!(v.err(), Some(Error::Refused));
@@ -681,4 +686,84 @@ fn revoking_and_collapsing_never_wait_for_a_slow_outside_copy() {
     assert!(log.last().unwrap().event.contains("collapsed"));
     assert!(audit_complete(log, &b.outside.last()));
     assert!(!audit_complete(&log[..log.len() - 1], &b.outside.last()));
+}
+/// The feed is in the attacker's hands. It answers every question, and makes its answers up.
+struct Liar {
+    sky: Sky,
+    how: fn(&Sky, u64) -> [u8; 48],
+    honest_until: u64,
+}
+impl Feed for Liar {
+    fn latest(&self) -> Option<(u64, [u8; 48])> {
+        let round = self.sky.round();
+        Some((round, self.signature(round)?))
+    }
+    fn signature(&self, round: u64) -> Option<[u8; 48]> {
+        if round <= self.honest_until {
+            return self.sky.signature(round);
+        }
+        Some((self.how)(&self.sky, round))
+    }
+}
+/// The owner's key was used early, over a value the attacker chose. Then the attacker's feed gives
+/// the vault that same value on the day. The vault must see that the beacon never signed it.
+#[test]
+fn a_lying_feed_cannot_bring_an_early_heartbeat_to_life() {
+    let ways: [fn(&Sky, u64) -> [u8; 48]; 4] = [
+        |_, _| [7; 48],
+        // A real signature from this beacon, but of an earlier round.
+        |sky, _| sky.sign(999),
+        // A signature of the right round, but by some other beacon.
+        |_, round| other_beacon().sign(round),
+        // A sound signature with one bit changed.
+        |sky, round| {
+            let mut s = sky.sign(round);
+            s[47] ^= 1;
+            s
+        },
+    ];
+    for (n, how) in ways.into_iter().enumerate() {
+        let (sky, clock, owner) = (Sky::new(), Hand::default(), SigningKey::generate());
+        let feed = |honest_until| Liar {
+            sky: sky.clone(),
+            how,
+            honest_until,
+        };
+        let open = |honest_until| {
+            Vault::open(
+                Zeroizing::new([7; 32]),
+                *owner.verifying_key(),
+                MAX_TTL,
+                Duration::from_secs(DAY),
+                clock.clone(),
+                sky.read_from(feed(honest_until)),
+                Outside::new(clock.clone()),
+            )
+        };
+        assert!(open(0).is_err(), "way {n}: opened on a forged round");
+        let mut vault = open(1000).unwrap();
+        let tomorrow = 1000 + (DAY - 60) / PERIOD;
+        let value = Sha256::digest(how(&sky, tomorrow)).into();
+        let early = owner.sign(&heartbeat_bytes(&Pulse {
+            round: tomorrow,
+            value,
+        }));
+        clock.forward(DAY - 60);
+        sky.time.forward(DAY - 60);
+        assert_eq!(
+            vault.heartbeat(tomorrow, &early),
+            Err(Error::Refused),
+            "way {n}"
+        );
+        let why = &vault.log().last().unwrap().event;
+        assert!(why.contains("no good beacon signature"), "way {n}: {why}");
+        clock.forward(60);
+        assert!(!vault.is_open(), "way {n}: the lever was held");
+    }
+}
+fn other_beacon() -> Sky {
+    Sky {
+        key: Arc::new(SecretKey::key_gen(&[9; 32], &[]).unwrap()),
+        ..Sky::new()
+    }
 }
